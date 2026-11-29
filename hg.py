@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-# ╔══════════════════════════════════════════════════════════════════════╗
-# ║   @Fuctuals — MEME EVENT  ·  Telegram giveaway bot                      ║
-# ║   python-telegram-bot + SQLite + Flask (Render Web Service)            ║
-# ╚══════════════════════════════════════════════════════════════════════╝
+# =======================================================================
+#   @Fuctuals - MEME EVENT  .  Telegram giveaway bot
+#   python-telegram-bot + SQLite + Flask (Render Web Service)
+# =======================================================================
 import os
 import html
-import json
 import random
 import sqlite3
 import logging
@@ -154,7 +153,7 @@ def esc(s):
     return html.escape(str(s if s is not None else ""))
 
 
-def gen_code(n=8):
+def gen_code(n=6):
     import secrets
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     return "".join(secrets.choice(alphabet) for _ in range(n))
@@ -186,7 +185,7 @@ async def check_membership(context, uid):
     return True
 
 
-# ============================== UI (colorful inline keyboards) ==============================
+# ============================== UI (plain inline keyboards) ==============================
 def kb(rows):
     return InlineKeyboardMarkup(rows)
 
@@ -199,30 +198,30 @@ def gate_kb():
     ch = CHANNEL.lstrip("@")
     gr = GROUP.lstrip("@")
     return kb([
-        [btn("📢 Join Channel", url=f"https://t.me/{ch}")],
-        [btn("💬 Join Group", url=f"https://t.me/{gr}")],
-        [btn("✅ Verify Membership", "verify")],
+        [btn("Join Channel", url=f"https://t.me/{ch}")],
+        [btn("Join Group", url=f"https://t.me/{gr}")],
+        [btn("Verify Membership", "verify")],
     ])
 
 
 def main_menu(uid):
     rows = [
-        [btn("🟣 Register Team", "reg"), btn("🔵 Join Team", "jointeam")],
-        [btn("👥 My Team", "myteam"), btn("🖼 Submit Meme", "submit")],
-        [btn("📨 My Submissions", "mysubs"), btn("🏆 Leaderboard", "lb")],
-        [btn("🔗 Referral Link", "reflink"), btn("📊 Referral Stats", "refstats")],
-        [btn("📜 Event Rules", "rules"), btn("📡 Event Status", "status")],
+        [btn("Register Team", "reg"), btn("Join Team", "jointeam")],
+        [btn("My Team", "myteam"), btn("Submit Meme", "submit")],
+        [btn("My Submissions", "mysubs"), btn("Leaderboard", "lb")],
+        [btn("Referral Link", "reflink"), btn("Referral Stats", "refstats")],
+        [btn("Event Rules", "rules"), btn("Event Status", "status")],
     ]
     if is_admin(uid):
-        rows.append([btn("🛠 Admin Panel", "admin")])
+        rows.append([btn("Admin Panel", "admin")])
     return kb(rows)
 
 
 def back_row(to="menu"):
-    return [btn("⬅️ Back", to), btn("✖️ Cancel", "menu")]
+    return [btn("Back", to), btn("Cancel", "menu")]
 
 
-HEADER = "✨ <b>@Fuctuals — MEME EVENT</b> ✨"
+HEADER = "<b>@Fuctuals - MEME EVENT</b>"
 
 
 async def send(update, text, markup=None, context=None):
@@ -262,6 +261,7 @@ def team_valid_referrals(team_id):
 
 
 def team_entries(team_id):
+    # 1 base entry + 1 extra chance for every 2 valid team referrals
     return 1 + (team_valid_referrals(team_id) // 2)
 
 
@@ -286,7 +286,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     args = context.args or []
 
-    # deep links: ref_<id>  or  team_<code>
+    # deep link: ref_<id> only (referral = extra chance to win).
+    # Team members are added by entering a TEAM CODE, not by a link.
     if args:
         a = args[0]
         if a.startswith("ref_") and a[4:].isdigit():
@@ -296,31 +297,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     db("INSERT OR IGNORE INTO referrals(referrer_id,invited_id,valid,created_at) VALUES(?,?,0,?)",
                        (ref_id, u.id, now()))
                     db("UPDATE users SET referred_by=? WHERE user_id=?", (ref_id, u.id))
-        elif a.startswith("team_"):
-            context.user_data["pending_join_code"] = a[5:]
 
     if not await check_membership(context, u.id):
-        await send(update, f"{HEADER}\n\n🔒 To join the event you must be in both communities:\n\n"
-                           f"📢 Channel: {esc(CHANNEL)}\n💬 Group: {esc(GROUP)}\n\n"
-                           "Join both, then tap <b>Verify Membership</b>.", gate_kb())
+        await send(update, f"{HEADER}\n\nTo join the event you must be in both communities:\n\n"
+                           f"Channel: {esc(CHANNEL)}\nGroup: {esc(GROUP)}\n\n"
+                           "Join both, then tap Verify Membership.", gate_kb())
         return
 
-    # membership good → validate any pending referral
+    # membership good -> validate any pending referral
     ref = credit_referral(True, u.id)
     if ref:
         audit(u.id, "referral_valid", f"referrer={ref}")
         try:
-            await context.bot.send_message(ref, "🎉 One of your referrals just verified — +1 valid referral!")
+            await context.bot.send_message(ref, "One of your referrals just verified - +1 valid referral (extra chance to win).")
         except TelegramError:
             pass
 
-    if context.user_data.get("pending_join_code"):
-        await do_join_team(update, context, context.user_data.pop("pending_join_code"))
-        return
-
-    await send(update, f"{HEADER}\n\n👋 Welcome, {esc(u.first_name)}!\n\n"
-                       "Build a team of 4, submit your best memes, invite friends for extra entries, "
-                       f"and win <b>{esc(PRIZE)}</b>.\n\nPick an option below 👇", main_menu(u.id))
+    await send(update, f"{HEADER}\n\nWelcome, {esc(u.first_name)}!\n\n"
+                       "Build a team of 4, submit your best memes, invite friends for extra chances to win, "
+                       f"and your team can win <b>{esc(PRIZE)}</b>.\n\nPick an option below.", main_menu(u.id))
 
 
 async def verify_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -332,13 +327,10 @@ async def verify_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ref = credit_referral(True, uid)
         if ref:
             try:
-                await context.bot.send_message(ref, "🎉 One of your referrals just verified — +1 valid referral!")
+                await context.bot.send_message(ref, "One of your referrals just verified - +1 valid referral (extra chance to win).")
             except TelegramError:
                 pass
-        if context.user_data.get("pending_join_code"):
-            await do_join_team(update, context, context.user_data.pop("pending_join_code"))
-            return
-        await send(update, f"{HEADER}\n\n✅ Membership verified! You're in.\n\nChoose an option 👇", main_menu(uid))
+        await send(update, f"{HEADER}\n\nMembership verified. You're in.\n\nChoose an option below.", main_menu(uid))
     else:
         await q.answer("You haven't joined both yet. Join the channel AND group, then try again.", show_alert=True)
 
@@ -353,18 +345,17 @@ async def menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # every interactive action re-checks membership
     if data != "menu" and not await check_membership(context, uid):
-        await send(update, f"{HEADER}\n\n🔒 You left one of the communities. Re-join to continue.", gate_kb())
+        await send(update, f"{HEADER}\n\nYou left one of the communities. Re-join to continue.", gate_kb())
         return
 
     context.user_data.pop("flow", None)
 
     if data == "menu":
-        await send(update, f"{HEADER}\n\nMain menu 👇", main_menu(uid))
+        await send(update, f"{HEADER}\n\nMain menu.", main_menu(uid))
     elif data == "reg":
         await start_register(update, context)
     elif data == "jointeam":
-        await send(update, f"{HEADER}\n\n🔵 <b>Join a Team</b>\n\nAsk a team leader for their invite link, or open it to join automatically. "
-                           "Each person can be in only one team.", kb([back_row()]))
+        await start_join(update, context)
     elif data == "myteam":
         await show_my_team(update, context)
     elif data == "submit":
@@ -389,11 +380,11 @@ async def menu_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def start_register(update, context):
     uid = update.effective_user.id
     if user_team(uid):
-        await send(update, f"{HEADER}\n\n⚠️ You're already in a team. Leave it first (ask your leader) to register a new one.", kb([back_row()]))
+        await send(update, f"{HEADER}\n\nYou're already in a team. Leave it first (ask your leader) to register a new one.", kb([back_row()]))
         return
     context.user_data["flow"] = "reg_name"
-    await send(update, f"{HEADER}\n\n🟣 <b>Register Team · 1/2</b>\n\nSend your <b>team name</b> (3–30 chars, unique).",
-               kb([[btn("✖️ Cancel", "menu")]]))
+    await send(update, f"{HEADER}\n\n<b>Register Team - Step 1 of 2</b>\n\nSend your <b>team name</b> (3-30 characters, must be unique).",
+               kb([[btn("Cancel", "menu")]]))
 
 
 async def reg_flow_text(update, context, text):
@@ -402,7 +393,7 @@ async def reg_flow_text(update, context, text):
     if flow == "reg_name":
         name = text.strip()
         if not (3 <= len(name) <= 30):
-            await update.message.reply_text("Name must be 3–30 characters. Try again:")
+            await update.message.reply_text("Name must be 3-30 characters. Try again:")
             return
         if db("SELECT 1 FROM teams WHERE lower(name)=lower(?)", (name,), "one"):
             await update.message.reply_text("That team name is taken. Pick another:")
@@ -410,7 +401,7 @@ async def reg_flow_text(update, context, text):
         context.user_data["reg_name"] = name
         context.user_data["flow"] = "reg_channel"
         await update.message.reply_text(
-            f"✅ Team name: <b>{esc(name)}</b>\n\n🟣 <b>Register Team · 2/2</b>\n\n"
+            f"Team name: <b>{esc(name)}</b>\n\n<b>Register Team - Step 2 of 2</b>\n\n"
             "Now send your team's <b>Telegram channel</b> as <code>@username</code>.",
             parse_mode=ParseMode.HTML)
     elif flow == "reg_channel":
@@ -436,40 +427,57 @@ async def reg_flow_text(update, context, text):
         db("INSERT OR IGNORE INTO team_members(team_id,user_id,role) VALUES(?,?,'leader')", (tid, uid))
         context.user_data.clear()
         audit(uid, "team_registered", f"team={name} id={tid}")
-        bu = await bot_username(context)
         await update.message.reply_text(
-            f"🎉 <b>Team registered!</b>\n\n👥 <b>{esc(name)}</b>\n📣 {esc(ch)}\n👑 Leader: you\n"
-            f"⏳ Status: <b>pending admin approval</b>\n\n🔗 Invite link (share with 3 teammates):\n"
-            f"<code>https://t.me/{bu}?start=team_{code}</code>\n\n"
-            "Your team needs <b>4 members</b> and admin approval before it can submit memes.",
+            f"<b>Team registered.</b>\n\nName: <b>{esc(name)}</b>\nChannel: {esc(ch)}\nLeader: you\n"
+            f"Status: <b>pending admin approval</b>\n\n"
+            f"<b>Team code: <code>{code}</code></b>\n\n"
+            "Share this code with your 3 teammates. Each of them opens the bot, taps "
+            "<b>Join Team</b>, and enters this code. Your team needs <b>4 members</b> and "
+            "admin approval before it can submit memes.",
             parse_mode=ParseMode.HTML, reply_markup=main_menu(uid))
         # notify admins
         await notify_admins(context,
-            f"🆕 <b>Team registration</b>\n\n👥 {esc(name)}\n📣 {esc(ch)}\n👑 Leader: {esc(update.effective_user.first_name)} "
+            f"<b>New team registration</b>\n\nName: {esc(name)}\nChannel: {esc(ch)}\nLeader: {esc(update.effective_user.first_name)} "
             f"(<code>{uid}</code>)\n\nApprove to let them compete.",
-            kb([[btn("✅ Approve Team", f"tapprove:{tid}"), btn("❌ Reject Team", f"treject:{tid}")]]))
+            kb([[btn("Approve Team", f"tapprove:{tid}"), btn("Reject Team", f"treject:{tid}")]]))
 
 
-async def do_join_team(update, context, code):
+# ============================== JOIN TEAM (by code) ==============================
+async def start_join(update, context):
     uid = update.effective_user.id
-    t = db("SELECT * FROM teams WHERE invite_code=?", (code,), "one")
+    if user_team(uid):
+        await send(update, f"{HEADER}\n\nYou're already in a team - you can only be in one.", kb([back_row()]))
+        return
+    context.user_data["flow"] = "join_code"
+    await send(update, f"{HEADER}\n\n<b>Join a Team</b>\n\nAsk your team leader for the <b>team code</b> "
+                       "(shown when they registered the team), then send it here.",
+               kb([[btn("Cancel", "menu")]]))
+
+
+async def join_code_text(update, context, text):
+    uid = update.effective_user.id
+    context.user_data.pop("flow", None)
+    code = text.strip().upper()
+    t = db("SELECT * FROM teams WHERE upper(invite_code)=?", (code,), "one")
     if not t:
-        await send(update, f"{HEADER}\n\n❌ That invite link is invalid or expired.", kb([back_row()]))
+        await update.message.reply_text("That team code is invalid. Check it with your leader and tap Join Team again.",
+                                        reply_markup=main_menu(uid))
         return
     if user_team(uid):
-        await send(update, f"{HEADER}\n\n⚠️ You're already in a team — you can only be in one.", kb([back_row()]))
+        await update.message.reply_text("You're already in a team - you can only be in one.", reply_markup=main_menu(uid))
         return
-    members = team_members(t["id"])
-    if len(members) >= 4:
-        await send(update, f"{HEADER}\n\n⚠️ Team <b>{esc(t['name'])}</b> is already full (4/4).", kb([back_row()]))
+    if len(team_members(t["id"])) >= 4:
+        await update.message.reply_text(f"Team {esc(t['name'])} is already full (4/4).",
+                                        parse_mode=ParseMode.HTML, reply_markup=main_menu(uid))
         return
     db("INSERT OR IGNORE INTO team_members(team_id,user_id,role) VALUES(?,?,'member')", (t["id"], uid))
     audit(uid, "team_joined", f"team={t['name']}")
     n = len(team_members(t["id"]))
-    await send(update, f"{HEADER}\n\n✅ You joined <b>{esc(t['name'])}</b>! ({n}/4 members)\n📣 {esc(t['channel'])}",
-               main_menu(uid))
+    await update.message.reply_text(
+        f"You joined <b>{esc(t['name'])}</b>. ({n}/4 members)\nChannel: {esc(t['channel'])}",
+        parse_mode=ParseMode.HTML, reply_markup=main_menu(uid))
     try:
-        await context.bot.send_message(t["leader_id"], f"👥 {esc(update.effective_user.first_name)} joined your team "
+        await context.bot.send_message(t["leader_id"], f"{esc(update.effective_user.first_name)} joined your team "
                                         f"<b>{esc(t['name'])}</b> ({n}/4).", parse_mode=ParseMode.HTML)
     except TelegramError:
         pass
@@ -479,23 +487,26 @@ async def show_my_team(update, context):
     uid = update.effective_user.id
     t = user_team(uid)
     if not t:
-        await send(update, f"{HEADER}\n\n👥 You're not in a team yet. Register one or join via an invite link.", kb([back_row()]))
+        await send(update, f"{HEADER}\n\nYou're not in a team yet. Register one, or tap Join Team and enter a team code.", kb([back_row()]))
         return
     members = team_members(t["id"])
     lines = []
     for m in members:
-        tag = "👑" if m["role"] == "leader" else "•"
+        tag = "(leader)" if m["role"] == "leader" else "-"
         who = ("@" + m["username"]) if m["username"] else esc(m["first_name"] or m["user_id"])
         lines.append(f"{tag} {esc(who)}")
-    status = {"pending": "⏳ Pending approval", "approved": "✅ Approved", "rejected": "❌ Rejected"}.get(t["status"], t["status"])
+    status = {"pending": "Pending approval", "approved": "Approved", "rejected": "Rejected"}.get(t["status"], t["status"])
     rows = []
-    if t["leader_id"] == uid and get_setting("event_state") in ("idle", "paused"):
-        rows.append([btn("🔁 Manage Members", f"tmanage:{t['id']}")])
+    code_line = ""
+    if t["leader_id"] == uid:
+        code_line = f"\nTeam code: <code>{esc(t['invite_code'])}</code> (share to add members)"
+        if get_setting("event_state") in ("idle", "paused"):
+            rows.append([btn("Manage Members", f"tmanage:{t['id']}")])
     rows.append(back_row())
     await send(update,
-        f"{HEADER}\n\n👥 <b>{esc(t['name'])}</b>\n📣 {esc(t['channel'])}\n{status}\n\n"
+        f"{HEADER}\n\n<b>{esc(t['name'])}</b>\nChannel: {esc(t['channel'])}\nStatus: {status}{code_line}\n\n"
         f"<b>Members ({len(members)}/4):</b>\n" + "\n".join(lines) +
-        f"\n\n🎟 Entries: <b>{team_entries(t['id'])}</b> · 🖼 Approved memes: <b>{team_approved_memes(t['id'])}</b>",
+        f"\n\nEntries: <b>{team_entries(t['id'])}</b>  .  Approved memes: <b>{team_approved_memes(t['id'])}</b>",
         kb(rows))
 
 
@@ -516,9 +527,9 @@ async def manage_members_cb(update, context):
         if m["role"] == "leader":
             continue
         who = ("@" + m["username"]) if m["username"] else (m["first_name"] or str(m["user_id"]))
-        rows.append([btn(f"➖ Remove {who}", f"tkick:{tid}:{m['user_id']}")])
-    rows.append([btn("⬅️ Back", "myteam")])
-    await send(update, f"{HEADER}\n\n🔁 <b>Manage members</b> — remove a teammate to free a slot.", kb(rows))
+        rows.append([btn(f"Remove {who}", f"tkick:{tid}:{m['user_id']}")])
+    rows.append([btn("Back", "myteam")])
+    await send(update, f"{HEADER}\n\n<b>Manage members</b> - remove a teammate to free a slot.", kb(rows))
 
 
 async def kick_member_cb(update, context):
@@ -541,20 +552,20 @@ async def prompt_submit(update, context):
     uid = update.effective_user.id
     t = user_team(uid)
     if not t:
-        await send(update, f"{HEADER}\n\n🖼 Join or register a team before submitting.", kb([back_row()]))
+        await send(update, f"{HEADER}\n\nJoin or register a team before submitting.", kb([back_row()]))
         return
     if t["status"] != "approved":
-        await send(update, f"{HEADER}\n\n⏳ Your team isn't approved yet. Memes open once an admin approves your team.", kb([back_row()]))
+        await send(update, f"{HEADER}\n\nYour team isn't approved yet. Memes open once an admin approves your team.", kb([back_row()]))
         return
     if len(team_members(t["id"])) < 4:
-        await send(update, f"{HEADER}\n\n👥 Your team needs 4 members before submitting ({len(team_members(t['id']))}/4).", kb([back_row()]))
+        await send(update, f"{HEADER}\n\nYour team needs 4 members before submitting ({len(team_members(t['id']))}/4).", kb([back_row()]))
         return
     if get_setting("event_state") != "running":
-        await send(update, f"{HEADER}\n\n📡 Submissions are open only while the event is <b>running</b>. Check Event Status.", kb([back_row()]))
+        await send(update, f"{HEADER}\n\nSubmissions are open only while the event is <b>running</b>. Check Event Status.", kb([back_row()]))
         return
     context.user_data["flow"] = "submit"
-    await send(update, f"{HEADER}\n\n🖼 <b>Submit Meme</b>\n\nSend your meme as a <b>photo</b> (image only).\n"
-                       "Text, videos, GIFs and stickers are not accepted.", kb([[btn("✖️ Cancel", "menu")]]))
+    await send(update, f"{HEADER}\n\n<b>Submit Meme</b>\n\nSend your meme as a <b>photo</b> (image only).\n"
+                       "Text, videos, GIFs and stickers are not accepted.", kb([[btn("Cancel", "menu")]]))
 
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -570,25 +581,25 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cd = int(get_setting("cooldown", DEFAULT_COOLDOWN))
     last = context.user_data.get("last_submit", 0)
     if time.time() - last < cd:
-        await update.message.reply_text(f"⏳ Slow down — wait {int(cd - (time.time() - last))}s before the next submission.")
+        await update.message.reply_text(f"Slow down - wait {int(cd - (time.time() - last))}s before the next submission.")
         return
     photo = update.message.photo[-1]
     fuid = photo.file_unique_id
     if db("SELECT 1 FROM submissions WHERE file_unique_id=?", (fuid,), "one"):
-        await update.message.reply_text("♻️ That exact image was already submitted. Send a different meme.")
+        await update.message.reply_text("That exact image was already submitted. Send a different meme.")
         return
     sid = db("INSERT INTO submissions(team_id,user_id,file_id,file_unique_id,status,created_at) VALUES(?,?,?,?, 'pending',?)",
              (t["id"], uid, photo.file_id, fuid, now()))
     context.user_data["last_submit"] = time.time()
     context.user_data.pop("flow", None)
     audit(uid, "meme_submitted", f"sub={sid} team={t['name']}")
-    await update.message.reply_text(f"✅ Submitted! (ID #{sid}) — an admin will review it shortly.", reply_markup=main_menu(uid))
-    cap = (f"🖼 <b>Meme #{sid}</b>\n👥 Team: {esc(t['name'])}\n📣 {esc(t['channel'])}\n"
-           f"🙍 By: <code>{uid}</code>")
+    await update.message.reply_text(f"Submitted. (ID #{sid}) - an admin will review it shortly.", reply_markup=main_menu(uid))
+    cap = (f"Meme #{sid}\nTeam: {esc(t['name'])}\nChannel: {esc(t['channel'])}\n"
+           f"By: <code>{uid}</code>")
     for aid in all_admin_ids():
         try:
             await context.bot.send_photo(aid, photo.file_id, caption=cap, parse_mode=ParseMode.HTML,
-                                         reply_markup=kb([[btn("✅ Approve", f"mok:{sid}"), btn("❌ Reject", f"mno:{sid}")]]))
+                                         reply_markup=kb([[btn("Approve", f"mok:{sid}"), btn("Reject", f"mno:{sid}")]]))
         except TelegramError:
             pass
 
@@ -607,15 +618,15 @@ async def meme_review_cb(update, context):
         await q.answer("Submission not found.", show_alert=True)
         return
     if s["status"] != "pending":
-        await q.answer(f"Already {s['status']} — no double review.", show_alert=True)
+        await q.answer(f"Already {s['status']} - no double review.", show_alert=True)
         return
     t = db("SELECT * FROM teams WHERE id=?", (s["team_id"],), "one")
     if action == "mok":
         db("UPDATE submissions SET status='approved', reviewed_by=? WHERE id=?", (uid, sid))
         audit(uid, "meme_approved", f"sub={sid}")
-        await q.answer("Approved ✅")
+        await q.answer("Approved.")
         try:
-            await q.edit_message_caption((q.message.caption or "") + f"\n\n✅ Approved by <code>{uid}</code>", parse_mode=ParseMode.HTML)
+            await q.edit_message_caption((q.message.caption or "") + f"\n\nApproved by <code>{uid}</code>", parse_mode=ParseMode.HTML)
         except BadRequest:
             pass
         # publish to the group, no personal info
@@ -624,15 +635,15 @@ async def meme_review_cb(update, context):
         except TelegramError as e:
             log.warning("publish to group failed: %s", e)
         try:
-            await context.bot.send_message(s["user_id"], f"🎉 Your meme #{sid} was <b>approved</b> and posted to {esc(GROUP)}!",
+            await context.bot.send_message(s["user_id"], f"Your meme #{sid} was <b>approved</b> and posted to {esc(GROUP)}.",
                                            parse_mode=ParseMode.HTML)
         except TelegramError:
             pass
-    else:  # reject → ask reason
+    else:  # reject -> ask reason
         context.user_data["flow"] = "reject_reason"
         context.user_data["reject_sid"] = sid
         await q.answer()
-        await q.message.reply_text(f"✍️ Send a short rejection reason for meme #{sid} (or send <code>-</code> for none):",
+        await q.message.reply_text(f"Send a short rejection reason for meme #{sid} (or send <code>-</code> for none):",
                                    parse_mode=ParseMode.HTML)
 
 
@@ -649,9 +660,9 @@ async def reject_reason_text(update, context, text):
     reason = "" if text.strip() == "-" else text.strip()[:200]
     db("UPDATE submissions SET status='rejected', reason=?, reviewed_by=? WHERE id=?", (reason, uid, sid))
     audit(uid, "meme_rejected", f"sub={sid} reason={reason}")
-    await update.message.reply_text(f"❌ Meme #{sid} rejected.")
+    await update.message.reply_text(f"Meme #{sid} rejected.")
     try:
-        msg = f"❌ Your meme #{sid} was not approved."
+        msg = f"Your meme #{sid} was not approved."
         if reason:
             msg += f"\nReason: {esc(reason)}"
         await context.bot.send_message(s["user_id"], msg, parse_mode=ParseMode.HTML)
@@ -663,22 +674,21 @@ async def show_my_subs(update, context):
     uid = update.effective_user.id
     rows = db("SELECT * FROM submissions WHERE user_id=? ORDER BY id DESC LIMIT 15", (uid,), "all")
     if not rows:
-        await send(update, f"{HEADER}\n\n📨 You haven't submitted any memes yet.", kb([back_row()]))
+        await send(update, f"{HEADER}\n\nYou haven't submitted any memes yet.", kb([back_row()]))
         return
-    ic = {"pending": "⏳", "approved": "✅", "rejected": "❌"}
-    lines = [f"{ic.get(r['status'],'•')} #{r['id']} — {r['status']}" + (f" ({esc(r['reason'])})" if r["reason"] else "") for r in rows]
-    await send(update, f"{HEADER}\n\n📨 <b>Your submissions</b>\n\n" + "\n".join(lines), kb([back_row()]))
+    lines = [f"#{r['id']} - {r['status']}" + (f" ({esc(r['reason'])})" if r["reason"] else "") for r in rows]
+    await send(update, f"{HEADER}\n\n<b>Your submissions</b>\n\n" + "\n".join(lines), kb([back_row()]))
 
 
-# ============================== REFERRALS ==============================
+# ============================== REFERRALS (extra chances) ==============================
 async def show_reflink(update, context):
     uid = update.effective_user.id
     bu = await bot_username(context)
     link = f"https://t.me/{bu}?start=ref_{uid}"
-    await send(update, f"{HEADER}\n\n🔗 <b>Your referral link</b>\n\n<code>{link}</code>\n\n"
-                       "Share it! Each friend who joins <b>both</b> communities and verifies counts as a valid referral.\n"
-                       "🎟 <b>Every 2 valid referrals = 1 extra team entry.</b>", kb([
-                           [btn("📤 Share", url=f"https://t.me/share/url?url={link}&text=Join%20the%20%40Fuctuals%20meme%20event!")],
+    await send(update, f"{HEADER}\n\n<b>Your referral link</b>\n\n<code>{link}</code>\n\n"
+                       "Share it. Each friend who joins <b>both</b> communities and verifies counts as a valid referral.\n"
+                       "<b>Every 2 valid referrals = 1 extra chance to win for your team.</b>", kb([
+                           [btn("Share", url=f"https://t.me/share/url?url={link}&text=Join%20the%20Fuctuals%20meme%20event")],
                            back_row()]))
 
 
@@ -688,10 +698,10 @@ async def show_refstats(update, context):
     valid = db("SELECT COUNT(*) c FROM referrals WHERE referrer_id=? AND valid=1", (uid,), "one")["c"]
     pending = total - valid
     t = user_team(uid)
-    extra = f"\n\n👥 Team <b>{esc(t['name'])}</b>: {team_valid_referrals(t['id'])} valid refs → <b>{team_entries(t['id'])}</b> entries" if t else ""
-    await send(update, f"{HEADER}\n\n📊 <b>Your referrals</b>\n\n"
-                       f"• Total invited: <b>{total}</b>\n• Valid: <b>{valid}</b>\n• Pending: <b>{pending}</b>\n"
-                       f"• Your extra entries: <b>{valid // 2}</b>{extra}", kb([back_row()]))
+    extra = f"\n\nTeam <b>{esc(t['name'])}</b>: {team_valid_referrals(t['id'])} valid refs = <b>{team_entries(t['id'])}</b> chances" if t else ""
+    await send(update, f"{HEADER}\n\n<b>Your referrals</b>\n\n"
+                       f"Total invited: <b>{total}</b>\nValid: <b>{valid}</b>\nPending: <b>{pending}</b>\n"
+                       f"Your extra chances: <b>{valid // 2}</b>{extra}", kb([back_row()]))
 
 
 # ============================== LEADERBOARD / RULES / STATUS ==============================
@@ -699,26 +709,26 @@ async def show_leaderboard(update, context):
     teams = db("SELECT * FROM teams WHERE status='approved'", (), "all")
     ranked = sorted(teams, key=lambda t: (team_approved_memes(t["id"]), team_entries(t["id"])), reverse=True)[:10]
     if not ranked:
-        await send(update, f"{HEADER}\n\n🏆 No approved teams yet. Be the first!", kb([back_row()]))
+        await send(update, f"{HEADER}\n\nNo approved teams yet. Be the first.", kb([back_row()]))
         return
-    medals = ["🥇", "🥈", "🥉"] + ["🏅"] * 7
-    lines = [f"{medals[i]} <b>{esc(t['name'])}</b> — 🖼 {team_approved_memes(t['id'])} memes · 🎟 {team_entries(t['id'])} entries"
+    lines = [f"{i+1}. <b>{esc(t['name'])}</b> - {team_approved_memes(t['id'])} memes, {team_entries(t['id'])} chances"
              for i, t in enumerate(ranked)]
-    await send(update, f"{HEADER}\n\n🏆 <b>Leaderboard</b>\n\n" + "\n".join(lines), kb([back_row()]))
+    await send(update, f"{HEADER}\n\n<b>Leaderboard</b>\n\n" + "\n".join(lines), kb([back_row()]))
 
 
 async def show_rules(update, context):
     thr = get_setting("threshold", DEFAULT_THRESHOLD)
-    await send(update, f"{HEADER}\n\n📜 <b>Event Rules</b>\n\n"
-               "1️⃣ Join both communities and verify.\n"
-               "2️⃣ Form a team of <b>4</b> with a unique name + channel.\n"
-               "3️⃣ Teams need admin approval to compete.\n"
-               "4️⃣ Submit <b>image memes</b> via this bot — admins review each one.\n"
-               "5️⃣ Approved memes post to the group as <i>via @TeamChannel</i>.\n"
-               "6️⃣ Invite friends — every <b>2</b> valid referrals = <b>1</b> extra entry.\n"
-               f"7️⃣ The event starts when the group hits <b>{esc(thr)}</b> members.\n"
-               f"8️⃣ Winner is drawn by weighted entries. Prize: <b>{esc(PRIZE)}</b> (gifted manually).\n\n"
-               "Play fair — duplicate memes and fake referrals are removed.", kb([back_row()]))
+    await send(update, f"{HEADER}\n\n<b>Event Rules</b>\n\n"
+               "1. Join both communities and verify.\n"
+               "2. Form a team of <b>4</b> with a unique name and channel.\n"
+               "3. Members join using the team code from the leader.\n"
+               "4. Teams need admin approval to compete.\n"
+               "5. Submit <b>image memes</b> via this bot - admins review each one.\n"
+               "6. Approved memes post to the group as 'via @TeamChannel'.\n"
+               "7. Invite friends - every <b>2</b> valid referrals = <b>1</b> extra chance to win.\n"
+               f"8. The event starts when the group hits <b>{esc(thr)}</b> members.\n"
+               f"9. Winner is drawn by weighted chances. Prize: <b>{esc(PRIZE)}</b> (gifted manually).\n\n"
+               "Play fair - duplicate memes and fake referrals are removed.", kb([back_row()]))
 
 
 async def group_count(context):
@@ -732,14 +742,13 @@ async def show_status(update, context):
     state = get_setting("event_state")
     thr = int(get_setting("threshold", DEFAULT_THRESHOLD))
     cnt = await group_count(context)
-    emoji = {"idle": "⚪", "running": "🟢", "paused": "🟡", "ended": "🔴"}.get(state, "⚪")
     bar = ""
     if cnt is not None:
         filled = min(10, int(10 * cnt / thr)) if thr else 10
-        bar = f"\n\n👥 Group: <b>{cnt}/{thr}</b>\n[{'█'*filled}{'░'*(10-filled)}]"
+        bar = f"\n\nGroup: <b>{cnt}/{thr}</b>\n[{'#'*filled}{'-'*(10-filled)}]"
     teams = db("SELECT COUNT(*) c FROM teams WHERE status='approved'", (), "one")["c"]
-    await send(update, f"{HEADER}\n\n📡 <b>Event Status</b>\n\nState: {emoji} <b>{state.upper()}</b>\n"
-                       f"✅ Approved teams: <b>{teams}</b>{bar}", kb([back_row()]))
+    await send(update, f"{HEADER}\n\n<b>Event Status</b>\n\nState: <b>{state.upper()}</b>\n"
+                       f"Approved teams: <b>{teams}</b>{bar}", kb([back_row()]))
 
 
 # ============================== ADMIN / OWNER ==============================
@@ -761,24 +770,24 @@ async def notify_admins(context, text, markup=None):
 async def admin_panel(update, context):
     uid = update.effective_user.id
     if not is_admin(uid):
-        await send(update, "⛔ Admins only.", kb([back_row()]))
+        await send(update, "Admins only.", kb([back_row()]))
         return
     pend_t = db("SELECT COUNT(*) c FROM teams WHERE status='pending'", (), "one")["c"]
     pend_m = db("SELECT COUNT(*) c FROM submissions WHERE status='pending'", (), "one")["c"]
     rows = [
-        [btn(f"⏳ Pending Teams ({pend_t})", "a_pteams"), btn(f"🖼 Pending Memes ({pend_m})", "a_pmemes")],
-        [btn("👥 Teams", "a_teams"), btn("📊 Stats", "a_stats")],
+        [btn(f"Pending Teams ({pend_t})", "a_pteams"), btn(f"Pending Memes ({pend_m})", "a_pmemes")],
+        [btn("Teams", "a_teams"), btn("Stats", "a_stats")],
     ]
     if is_owner(uid):
         rows += [
-            [btn("🟢 Start", "a_start"), btn("🟡 Pause", "a_pause"), btn("🔵 Resume", "a_resume"), btn("🔴 End", "a_end")],
-            [btn("🔒 Lock Group", "a_lock"), btn("🎲 Draw Winner", "a_draw")],
-            [btn("➕ Add Admin", "a_addadmin"), btn("➖ Remove Admin", "a_deladmin"), btn("👮 Admins", "a_admins")],
-            [btn("📣 Broadcast", "a_broadcast"), btn("🗂 Audit Logs", "a_logs")],
-            [btn("⚙️ Set Threshold", "a_thr"), btn("⏱ Set Cooldown", "a_cd")],
+            [btn("Start", "a_start"), btn("Pause", "a_pause"), btn("Resume", "a_resume"), btn("End", "a_end")],
+            [btn("Lock Group", "a_lock"), btn("Draw Winner", "a_draw")],
+            [btn("Add Admin", "a_addadmin"), btn("Remove Admin", "a_deladmin"), btn("Admins", "a_admins")],
+            [btn("Broadcast", "a_broadcast"), btn("Audit Logs", "a_logs")],
+            [btn("Set Threshold", "a_thr"), btn("Set Cooldown", "a_cd")],
         ]
-    rows.append([btn("⬅️ Back", "menu")])
-    await send(update, f"{HEADER}\n\n🛠 <b>{'Owner' if is_owner(uid) else 'Admin'} Panel</b>", kb(rows))
+    rows.append([btn("Back", "menu")])
+    await send(update, f"{HEADER}\n\n<b>{'Owner' if is_owner(uid) else 'Admin'} Panel</b>", kb(rows))
 
 
 async def admin_cb(update, context):
@@ -798,32 +807,31 @@ async def admin_cb(update, context):
     if data == "a_pteams":
         rows = db("SELECT * FROM teams WHERE status='pending' ORDER BY id", (), "all")
         if not rows:
-            await send(update, f"{HEADER}\n\n✅ No pending teams.", kb([[btn('⬅️ Back', 'admin')]]))
+            await send(update, f"{HEADER}\n\nNo pending teams.", kb([[btn('Back', 'admin')]]))
             return
-        body = "\n".join(f"#{t['id']} <b>{esc(t['name'])}</b> — {esc(t['channel'])}" for t in rows)
-        kbrows = [[btn(f"✅ #{t['id']}", f"tapprove:{t['id']}"), btn(f"❌ #{t['id']}", f"treject:{t['id']}")] for t in rows[:8]]
-        kbrows.append([btn("⬅️ Back", "admin")])
-        await send(update, f"{HEADER}\n\n⏳ <b>Pending teams</b>\n\n{body}", kb(kbrows))
+        body = "\n".join(f"#{t['id']} <b>{esc(t['name'])}</b> - {esc(t['channel'])}" for t in rows)
+        kbrows = [[btn(f"Approve #{t['id']}", f"tapprove:{t['id']}"), btn(f"Reject #{t['id']}", f"treject:{t['id']}")] for t in rows[:8]]
+        kbrows.append([btn("Back", "admin")])
+        await send(update, f"{HEADER}\n\n<b>Pending teams</b>\n\n{body}", kb(kbrows))
     elif data == "a_pmemes":
         rows = db("SELECT * FROM submissions WHERE status='pending' ORDER BY id LIMIT 10", (), "all")
         if not rows:
-            await send(update, f"{HEADER}\n\n✅ No pending memes.", kb([[btn('⬅️ Back', 'admin')]]))
+            await send(update, f"{HEADER}\n\nNo pending memes.", kb([[btn('Back', 'admin')]]))
             return
         for s in rows:
             t = db("SELECT * FROM teams WHERE id=?", (s["team_id"],), "one")
             try:
                 await context.bot.send_photo(uid, s["file_id"],
-                    caption=f"🖼 #{s['id']} · {esc(t['name'] if t else '?')} · {esc(t['channel'] if t else '')}",
+                    caption=f"#{s['id']} . {esc(t['name'] if t else '?')} . {esc(t['channel'] if t else '')}",
                     parse_mode=ParseMode.HTML,
-                    reply_markup=kb([[btn("✅ Approve", f"mok:{s['id']}"), btn("❌ Reject", f"mno:{s['id']}")]]))
+                    reply_markup=kb([[btn("Approve", f"mok:{s['id']}"), btn("Reject", f"mno:{s['id']}")]]))
             except TelegramError:
                 pass
         await q.answer("Sent pending memes above.")
     elif data == "a_teams":
         rows = db("SELECT * FROM teams ORDER BY id DESC LIMIT 20", (), "all")
-        ic = {"pending": "⏳", "approved": "✅", "rejected": "❌"}
-        body = "\n".join(f"{ic.get(t['status'],'•')} #{t['id']} {esc(t['name'])} ({len(team_members(t['id']))}/4) {esc(t['channel'])}" for t in rows) or "None"
-        await send(update, f"{HEADER}\n\n👥 <b>Teams</b>\n\n{body}", kb([[btn('⬅️ Back', 'admin')]]))
+        body = "\n".join(f"[{t['status']}] #{t['id']} {esc(t['name'])} ({len(team_members(t['id']))}/4) {esc(t['channel'])}" for t in rows) or "None"
+        await send(update, f"{HEADER}\n\n<b>Teams</b>\n\n{body}", kb([[btn('Back', 'admin')]]))
     elif data == "a_stats":
         s = {
             "users": db("SELECT COUNT(*) c FROM users", (), "one")["c"],
@@ -832,19 +840,19 @@ async def admin_cb(update, context):
             "memes": db("SELECT COUNT(*) c FROM submissions WHERE status='approved'", (), "one")["c"],
             "refs": db("SELECT COUNT(*) c FROM referrals WHERE valid=1", (), "one")["c"],
         }
-        await send(update, f"{HEADER}\n\n📊 <b>Stats</b>\n\n👤 Users: {s['users']}\n👥 Teams: {s['teams']} "
-                   f"(✅ {s['approved']})\n🖼 Approved memes: {s['memes']}\n🔗 Valid referrals: {s['refs']}",
-                   kb([[btn('⬅️ Back', 'admin')]]))
+        await send(update, f"{HEADER}\n\n<b>Stats</b>\n\nUsers: {s['users']}\nTeams: {s['teams']} "
+                   f"(approved {s['approved']})\nApproved memes: {s['memes']}\nValid referrals: {s['refs']}",
+                   kb([[btn('Back', 'admin')]]))
     elif data in ("a_start", "a_pause", "a_resume", "a_end"):
         mp = {"a_start": "running", "a_pause": "paused", "a_resume": "running", "a_end": "ended"}
         set_setting("event_state", mp[data])
         if data == "a_start":
             set_setting("start_announced", "1")
         audit(uid, "event_" + mp[data])
-        await send(update, f"{HEADER}\n\n✅ Event is now <b>{mp[data].upper()}</b>.", kb([[btn('⬅️ Back', 'admin')]]))
+        await send(update, f"{HEADER}\n\nEvent is now <b>{mp[data].upper()}</b>.", kb([[btn('Back', 'admin')]]))
         if data == "a_start":
             try:
-                await context.bot.send_message(GROUP, "🟢 <b>The @Fuctuals Meme Event has begun!</b> Submit your memes through the bot. 🖼",
+                await context.bot.send_message(GROUP, "<b>The @Fuctuals Meme Event has begun.</b> Submit your memes through the bot.",
                                                 parse_mode=ParseMode.HTML)
             except TelegramError:
                 pass
@@ -852,17 +860,17 @@ async def admin_cb(update, context):
         set_setting("group_locked", "1")
         try:
             await context.bot.set_chat_permissions(GROUP, constants.ChatPermissions(can_send_messages=False))
-            msg = "🔒 Group locked — only approved memes post here now."
+            msg = "Group locked - only approved memes post here now."
         except TelegramError as e:
-            msg = f"⚠️ Couldn't change group permissions ({esc(e)}). Make me an admin with 'Change group info'/'Ban users'."
-        await send(update, f"{HEADER}\n\n{msg}", kb([[btn('⬅️ Back', 'admin')]]))
+            msg = f"Couldn't change group permissions ({esc(e)}). Make me an admin with the right to change group info / ban users."
+        await send(update, f"{HEADER}\n\n{msg}", kb([[btn('Back', 'admin')]]))
     elif data == "a_draw":
         await draw_confirm(update, context)
     elif data == "a_admins":
         rows = db("SELECT user_id FROM admins", (), "all")
-        body = "\n".join(f"👑 <code>{o}</code> (owner)" for o in OWNER_IDS)
-        body += "\n" + ("\n".join(f"👮 <code>{r['user_id']}</code>" for r in rows) if rows else "")
-        await send(update, f"{HEADER}\n\n👮 <b>Admins</b>\n\n{body}", kb([[btn('⬅️ Back', 'admin')]]))
+        body = "\n".join(f"<code>{o}</code> (owner)" for o in OWNER_IDS)
+        body += "\n" + ("\n".join(f"<code>{r['user_id']}</code>" for r in rows) if rows else "")
+        await send(update, f"{HEADER}\n\n<b>Admins</b>\n\n{body}", kb([[btn('Back', 'admin')]]))
     elif data in ("a_addadmin", "a_deladmin", "a_broadcast", "a_thr", "a_cd"):
         context.user_data["flow"] = data
         prompts = {"a_addadmin": "Send the numeric Telegram ID to add as admin:",
@@ -870,11 +878,11 @@ async def admin_cb(update, context):
                    "a_broadcast": "Send the broadcast message (sent to all participants):",
                    "a_thr": "Send the new member threshold (number):",
                    "a_cd": "Send the submission cooldown in seconds (number):"}
-        await send(update, f"{HEADER}\n\n✍️ {prompts[data]}", kb([[btn("✖️ Cancel", "admin")]]))
+        await send(update, f"{HEADER}\n\n{prompts[data]}", kb([[btn("Cancel", "admin")]]))
     elif data == "a_logs":
         rows = db("SELECT * FROM audit ORDER BY id DESC LIMIT 20", (), "all")
-        body = "\n".join(f"• <code>{r['actor_id']}</code> {esc(r['action'])} {esc(r['detail'])}" for r in rows) or "No logs."
-        await send(update, f"{HEADER}\n\n🗂 <b>Audit (latest 20)</b>\n\n{body}", kb([[btn('⬅️ Back', 'admin')]]))
+        body = "\n".join(f"<code>{r['actor_id']}</code> {esc(r['action'])} {esc(r['detail'])}" for r in rows) or "No logs."
+        await send(update, f"{HEADER}\n\n<b>Audit (latest 20)</b>\n\n{body}", kb([[btn('Back', 'admin')]]))
 
 
 async def team_review_cb(update, context):
@@ -895,14 +903,14 @@ async def team_review_cb(update, context):
     new = "approved" if action == "tapprove" else "rejected"
     db("UPDATE teams SET status=? WHERE id=?", (new, tid))
     audit(uid, "team_" + new, f"team={tid}")
-    await q.answer(f"Team {new} ✅" if new == "approved" else "Team rejected")
+    await q.answer("Team approved." if new == "approved" else "Team rejected.")
     try:
-        await q.edit_message_text((q.message.text or f"Team #{tid}") + f"\n\n{'✅ Approved' if new=='approved' else '❌ Rejected'} by <code>{uid}</code>",
+        await q.edit_message_text((q.message.text or f"Team #{tid}") + f"\n\n{'Approved' if new=='approved' else 'Rejected'} by <code>{uid}</code>",
                                   parse_mode=ParseMode.HTML)
     except BadRequest:
         pass
-    msg = (f"✅ Your team <b>{esc(t['name'])}</b> was approved! You can submit memes once the event is running."
-           if new == "approved" else f"❌ Your team <b>{esc(t['name'])}</b> was not approved.")
+    msg = (f"Your team <b>{esc(t['name'])}</b> was approved. You can submit memes once the event is running."
+           if new == "approved" else f"Your team <b>{esc(t['name'])}</b> was not approved.")
     try:
         await context.bot.send_message(t["leader_id"], msg, parse_mode=ParseMode.HTML)
     except TelegramError:
@@ -923,7 +931,7 @@ async def admin_flow_text(update, context, text):
         tid = int(text.strip())
         db("INSERT OR IGNORE INTO admins(user_id,added_by,created_at) VALUES(?,?,?)", (tid, uid, now()))
         audit(uid, "admin_added", str(tid))
-        await update.message.reply_text(f"✅ <code>{tid}</code> is now an admin.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"<code>{tid}</code> is now an admin.", parse_mode=ParseMode.HTML)
     elif flow == "a_deladmin":
         tid = int(text.strip()) if text.strip().isdigit() else 0
         if tid in OWNER_IDS:
@@ -931,29 +939,29 @@ async def admin_flow_text(update, context, text):
             return
         db("DELETE FROM admins WHERE user_id=?", (tid,))
         audit(uid, "admin_removed", str(tid))
-        await update.message.reply_text(f"✅ Removed admin <code>{tid}</code>.", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(f"Removed admin <code>{tid}</code>.", parse_mode=ParseMode.HTML)
     elif flow == "a_thr":
         if not text.strip().isdigit():
             await update.message.reply_text("Send a number.")
             return
         set_setting("threshold", int(text.strip()))
-        await update.message.reply_text(f"✅ Threshold set to {int(text.strip())}.")
+        await update.message.reply_text(f"Threshold set to {int(text.strip())}.")
     elif flow == "a_cd":
         if not text.strip().isdigit():
             await update.message.reply_text("Send a number.")
             return
         set_setting("cooldown", int(text.strip()))
-        await update.message.reply_text(f"✅ Cooldown set to {int(text.strip())}s.")
+        await update.message.reply_text(f"Cooldown set to {int(text.strip())}s.")
     elif flow == "a_broadcast":
         sent = 0
         for r in db("SELECT user_id FROM users WHERE joined_ok=1", (), "all"):
             try:
-                await context.bot.send_message(r["user_id"], f"📣 <b>@Fuctuals</b>\n\n{esc(text)}", parse_mode=ParseMode.HTML)
+                await context.bot.send_message(r["user_id"], f"<b>@Fuctuals</b>\n\n{esc(text)}", parse_mode=ParseMode.HTML)
                 sent += 1
             except TelegramError:
                 pass
         audit(uid, "broadcast", f"sent={sent}")
-        await update.message.reply_text(f"📣 Broadcast sent to {sent} participants.")
+        await update.message.reply_text(f"Broadcast sent to {sent} participants.")
 
 
 # ============================== WINNER DRAW ==============================
@@ -968,12 +976,12 @@ def eligible_teams():
 async def draw_confirm(update, context):
     teams = eligible_teams()
     if not teams:
-        await send(update, f"{HEADER}\n\n🎲 No eligible teams (need 4 members, approval and ≥1 approved meme).", kb([[btn('⬅️ Back', 'admin')]]))
+        await send(update, f"{HEADER}\n\nNo eligible teams (need 4 members, approval and at least 1 approved meme).", kb([[btn('Back', 'admin')]]))
         return
-    rows = [[btn(f"🎲 {esc(t['name'])} ({team_entries(t['id'])} entries)", f"wpick:{t['id']}")] for t in teams[:10]]
-    rows.append([btn("🎰 Random (weighted)", "wrandom")])
-    rows.append([btn("⬅️ Back", "admin")])
-    await send(update, f"{HEADER}\n\n🎲 <b>Draw Winner</b>\n\nPick a team manually, or draw weighted-random by entries.\n"
+    rows = [[btn(f"{esc(t['name'])} ({team_entries(t['id'])} chances)", f"wpick:{t['id']}")] for t in teams[:10]]
+    rows.append([btn("Random (weighted)", "wrandom")])
+    rows.append([btn("Back", "admin")])
+    await send(update, f"{HEADER}\n\n<b>Draw Winner</b>\n\nPick a team manually, or draw weighted-random by chances.\n"
                        f"Eligible: <b>{len(teams)}</b>", kb(rows))
 
 
@@ -1003,9 +1011,9 @@ async def winner_cb(update, context):
             return
     context.user_data["win_tid"] = chosen["id"]
     await q.answer()
-    await send(update, f"{HEADER}\n\n⚠️ Confirm winner: <b>{esc(chosen['name'])}</b> ({esc(chosen['channel'])})?\n\n"
+    await send(update, f"{HEADER}\n\nConfirm winner: <b>{esc(chosen['name'])}</b> ({esc(chosen['channel'])})?\n\n"
                "This is permanent and will be announced publicly.",
-               kb([[btn("✅ Confirm & Announce", "wconfirm"), btn("✖️ Cancel", "admin")]]))
+               kb([[btn("Confirm and Announce", "wconfirm"), btn("Cancel", "admin")]]))
 
 
 async def winner_confirm_cb(update, context):
@@ -1020,7 +1028,7 @@ async def winner_confirm_cb(update, context):
     tid = context.user_data.pop("win_tid", None)
     t = db("SELECT * FROM teams WHERE id=?", (tid,), "one") if tid else None
     if not t:
-        await q.answer("Expired — draw again.", show_alert=True)
+        await q.answer("Expired - draw again.", show_alert=True)
         return
     await q.answer()
     leader = db("SELECT * FROM users WHERE user_id=?", (t["leader_id"],), "one")
@@ -1029,10 +1037,10 @@ async def winner_confirm_cb(update, context):
     db("INSERT INTO winners(team_id,name,channel,leader,memes,referrals,created_at) VALUES(?,?,?,?,?,?,?)",
        (tid, t["name"], t["channel"], str(lead_tag), memes, refs, now()))
     audit(uid, "winner_drawn", f"team={t['name']}")
-    announcement = (f"🏆 <b>@Fuctuals — GIVEAWAY WINNER</b>\n\n"
+    announcement = (f"<b>@Fuctuals - GIVEAWAY WINNER</b>\n\n"
                     f"Team: <b>{esc(t['name'])}</b>\nChannel: {esc(t['channel'])}\nLeader: {esc(lead_tag)}\n"
                     f"Approved Memes: {memes}\nValid Referrals: {refs}\n\n"
-                    f"🎁 Prize: <b>{esc(PRIZE)}</b>\n\nCongratulations to the winning team! 🤍\n\n"
+                    f"Prize: <b>{esc(PRIZE)}</b>\n\nCongratulations to the winning team!\n\n"
                     "<i>Premium will be gifted manually by the owners.</i>")
     try:
         await context.bot.send_message(GROUP, announcement, parse_mode=ParseMode.HTML)
@@ -1040,17 +1048,17 @@ async def winner_confirm_cb(update, context):
         log.warning("winner announce failed: %s", e)
     for m in team_members(tid):
         try:
-            await context.bot.send_message(m["user_id"], f"🎉 Your team <b>{esc(t['name'])}</b> won {esc(PRIZE)}! "
-                                            "The owners will arrange your prize. 🤍", parse_mode=ParseMode.HTML)
+            await context.bot.send_message(m["user_id"], f"Your team <b>{esc(t['name'])}</b> won {esc(PRIZE)}. "
+                                            "The owners will arrange your prize.", parse_mode=ParseMode.HTML)
         except TelegramError:
             pass
-    await send(update, f"{HEADER}\n\n✅ Winner announced: <b>{esc(t['name'])}</b>.", kb([[btn('⬅️ Back', 'admin')]]))
+    await send(update, f"{HEADER}\n\nWinner announced: <b>{esc(t['name'])}</b>.", kb([[btn('Back', 'admin')]]))
 
 
 # ============================== COMMANDS ==============================
 async def cmd_help(update, context):
     await update.effective_message.reply_text(
-        f"{HEADER}\n\n<b>Commands</b>\n/start · /help · /id\n"
+        f"{HEADER}\n\n<b>Commands</b>\n/start . /help . /id\n"
         "Participants use the buttons from /start.\n\n"
         "<b>Admins:</b> /admin /pending /teams /stats\n"
         "<b>Owners:</b> /addadmin /removeadmin /admins /lock /startevent /pause /resume /end /broadcast /draw /winner /logs",
@@ -1059,12 +1067,12 @@ async def cmd_help(update, context):
 
 async def cmd_id(update, context):
     u = update.effective_user
-    await update.effective_message.reply_text(f"🆔 Your ID: <code>{u.id}</code>", parse_mode=ParseMode.HTML)
+    await update.effective_message.reply_text(f"Your ID: <code>{u.id}</code>", parse_mode=ParseMode.HTML)
 
 
 async def cmd_admin(update, context):
     if not is_admin(update.effective_user.id):
-        await update.effective_message.reply_text("⛔ Admins only.")
+        await update.effective_message.reply_text("Admins only.")
         return
     await admin_panel(update, context)
 
@@ -1074,16 +1082,15 @@ async def cmd_pending(update, context):
         return
     pt = db("SELECT COUNT(*) c FROM teams WHERE status='pending'", (), "one")["c"]
     pm = db("SELECT COUNT(*) c FROM submissions WHERE status='pending'", (), "one")["c"]
-    await update.effective_message.reply_text(f"⏳ Pending — teams: {pt}, memes: {pm}. Open /admin to review.")
+    await update.effective_message.reply_text(f"Pending - teams: {pt}, memes: {pm}. Open /admin to review.")
 
 
 async def cmd_teams(update, context):
     if not is_admin(update.effective_user.id):
         return
     rows = db("SELECT * FROM teams ORDER BY id DESC LIMIT 20", (), "all")
-    ic = {"pending": "⏳", "approved": "✅", "rejected": "❌"}
-    body = "\n".join(f"{ic.get(t['status'],'•')} #{t['id']} {esc(t['name'])} ({len(team_members(t['id']))}/4)" for t in rows) or "None"
-    await update.effective_message.reply_text(f"👥 <b>Teams</b>\n{body}", parse_mode=ParseMode.HTML)
+    body = "\n".join(f"[{t['status']}] #{t['id']} {esc(t['name'])} ({len(team_members(t['id']))}/4)" for t in rows) or "None"
+    await update.effective_message.reply_text(f"<b>Teams</b>\n{body}", parse_mode=ParseMode.HTML)
 
 
 async def cmd_stats(update, context):
@@ -1092,16 +1099,16 @@ async def cmd_stats(update, context):
     users = db("SELECT COUNT(*) c FROM users", (), "one")["c"]
     teams = db("SELECT COUNT(*) c FROM teams", (), "one")["c"]
     memes = db("SELECT COUNT(*) c FROM submissions WHERE status='approved'", (), "one")["c"]
-    await update.effective_message.reply_text(f"📊 Users {users} · Teams {teams} · Approved memes {memes}")
+    await update.effective_message.reply_text(f"Users {users} . Teams {teams} . Approved memes {memes}")
 
 
 async def _owner_cmd(update, state, label, context):
     if not is_owner(update.effective_user.id):
-        await update.effective_message.reply_text("⛔ Owners only.")
+        await update.effective_message.reply_text("Owners only.")
         return False
     set_setting("event_state", state)
     audit(update.effective_user.id, "event_" + state)
-    await update.effective_message.reply_text(f"✅ Event {label}.")
+    await update.effective_message.reply_text(f"Event {label}.")
     return True
 
 
@@ -1128,9 +1135,9 @@ async def cmd_lock(update, context):
     set_setting("group_locked", "1")
     try:
         await context.bot.set_chat_permissions(GROUP, constants.ChatPermissions(can_send_messages=False))
-        await update.effective_message.reply_text("🔒 Group locked.")
+        await update.effective_message.reply_text("Group locked.")
     except TelegramError as e:
-        await update.effective_message.reply_text(f"⚠️ Couldn't lock: {e} (make me a group admin).")
+        await update.effective_message.reply_text(f"Couldn't lock: {e} (make me a group admin).")
 
 
 async def cmd_addadmin(update, context):
@@ -1140,7 +1147,7 @@ async def cmd_addadmin(update, context):
         tid = int(context.args[0])
         db("INSERT OR IGNORE INTO admins(user_id,added_by,created_at) VALUES(?,?,?)", (tid, update.effective_user.id, now()))
         audit(update.effective_user.id, "admin_added", str(tid))
-        await update.effective_message.reply_text(f"✅ Added admin {tid}.")
+        await update.effective_message.reply_text(f"Added admin {tid}.")
     else:
         await update.effective_message.reply_text("Usage: /addadmin <numeric_id>")
 
@@ -1155,7 +1162,7 @@ async def cmd_removeadmin(update, context):
             return
         db("DELETE FROM admins WHERE user_id=?", (tid,))
         audit(update.effective_user.id, "admin_removed", str(tid))
-        await update.effective_message.reply_text(f"✅ Removed admin {tid}.")
+        await update.effective_message.reply_text(f"Removed admin {tid}.")
     else:
         await update.effective_message.reply_text("Usage: /removeadmin <numeric_id>")
 
@@ -1164,7 +1171,7 @@ async def cmd_admins(update, context):
     if not is_owner(update.effective_user.id):
         return
     rows = db("SELECT user_id FROM admins", (), "all")
-    body = "\n".join([f"👑 {o} (owner)" for o in OWNER_IDS] + [f"👮 {r['user_id']}" for r in rows])
+    body = "\n".join([f"{o} (owner)" for o in OWNER_IDS] + [f"{r['user_id']}" for r in rows])
     await update.effective_message.reply_text("Admins:\n" + body)
 
 
@@ -1178,18 +1185,18 @@ async def cmd_broadcast(update, context):
     sent = 0
     for r in db("SELECT user_id FROM users WHERE joined_ok=1", (), "all"):
         try:
-            await context.bot.send_message(r["user_id"], f"📣 <b>@Fuctuals</b>\n\n{esc(msg)}", parse_mode=ParseMode.HTML)
+            await context.bot.send_message(r["user_id"], f"<b>@Fuctuals</b>\n\n{esc(msg)}", parse_mode=ParseMode.HTML)
             sent += 1
         except TelegramError:
             pass
-    await update.effective_message.reply_text(f"📣 Sent to {sent}.")
+    await update.effective_message.reply_text(f"Sent to {sent}.")
 
 
 async def cmd_draw(update, context):
     if not is_owner(update.effective_user.id):
         return
     await admin_panel(update, context)
-    await update.effective_message.reply_text("Open 🎲 Draw Winner in the panel above.")
+    await update.effective_message.reply_text("Open Draw Winner in the panel above.")
 
 
 async def cmd_winner(update, context):
@@ -1198,7 +1205,7 @@ async def cmd_winner(update, context):
         await update.effective_message.reply_text("No winner drawn yet.")
         return
     await update.effective_message.reply_text(
-        f"🏆 Winner: <b>{esc(w['name'])}</b> ({esc(w['channel'])})\nMemes {w['memes']} · Refs {w['referrals']}",
+        f"Winner: <b>{esc(w['name'])}</b> ({esc(w['channel'])})\nMemes {w['memes']} . Refs {w['referrals']}",
         parse_mode=ParseMode.HTML)
 
 
@@ -1218,6 +1225,8 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.effective_message.text
     if flow in ("reg_name", "reg_channel"):
         await reg_flow_text(update, context, text)
+    elif flow == "join_code":
+        await join_code_text(update, context, text)
     elif flow == "reject_reason":
         await reject_reason_text(update, context, text)
     elif flow in ("a_addadmin", "a_deladmin", "a_broadcast", "a_thr", "a_cd"):
@@ -1235,8 +1244,8 @@ async def event_watch(context: ContextTypes.DEFAULT_TYPE):
         set_setting("start_announced", "1")
         audit(0, "event_auto_started", f"count={cnt}")
         try:
-            await context.bot.send_message(GROUP, f"🟢 <b>The @Fuctuals Meme Event has begun!</b> ({cnt} members) "
-                                            "Submit your memes through the bot! 🖼", parse_mode=ParseMode.HTML)
+            await context.bot.send_message(GROUP, f"<b>The @Fuctuals Meme Event has begun.</b> ({cnt} members) "
+                                            "Submit your memes through the bot.", parse_mode=ParseMode.HTML)
         except TelegramError:
             pass
 
@@ -1301,7 +1310,7 @@ def main():
     if app.job_queue:
         app.job_queue.run_repeating(event_watch, interval=60, first=20)
 
-    log.info("Bot starting (polling)…")
+    log.info("Bot starting (polling)...")
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
