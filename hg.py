@@ -1,10 +1,11 @@
 # BEAX Monitoring — standalone v1.4 build
-# Python 3.10+; install: python -m pip install Pillow cryptography
-# Run: python BEAX_Monitoring.py
+# Python 3.10+; install: python -m pip install -r requirements.txt
+# Run: python hg.py
 # Starts in DEMO mode unless DEMO_MODE=0 and Meta settings are supplied.
 # Fresh registration is closed; owner can grant access using /grant.
 # Runtime SQLite database and webhook encryption key are generated locally.
 import os, json, time, re, sqlite3, html, logging, threading, urllib.request, urllib.parse, urllib.error, io
+import http.client, traceback
 from contextlib import contextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,9 +59,9 @@ class GraphProvider:
                     result.update(state='ACTIVE',health='OK',observed_at=time.time())
             except urllib.error.HTTPError as exc:
                 try: code=json.loads(exc.read(65536)).get('error',{}).get('code')
-                except (ValueError,AttributeError,TypeError,OSError): code=None
+                except (ValueError,AttributeError,TypeError,OSError,http.client.HTTPException): code=None
                 result=classify_error(code,exc.code)
-            except (OSError,ValueError): result=error_result('NETWORK_ERROR','Could not reach Meta or decode its response.')
+            except (OSError,ValueError,http.client.HTTPException): result=error_result('NETWORK_ERROR','Could not reach Meta or decode its response.')
             if result['health'] in ('RATE_LIMIT','AUTH_ERROR'):
                 self.blocked_until=time.time()+300; self.blocked_result=result
             self.cache[key]=result
@@ -77,7 +78,7 @@ LOG=logging.getLogger('beax')
 def load_env():
     p=ROOT/'.env'
     if p.exists():
-        for line in p.read_text().splitlines():
+        for line in p.read_text(encoding='utf-8-sig').splitlines():
             if '=' in line and not line.lstrip().startswith('#'):
                 k,v=line.split('=',1); os.environ.setdefault(k.strip(),v.strip().strip('"\''))
 load_env()
@@ -195,7 +196,7 @@ def tg(method,payload=None,photo=None):
         try: msg=json.load(e).get('description','HTTP error')
         except Exception: msg='HTTP error'
         raise APIError(f'{method}: {e.code} {msg}') from None
-    except (OSError,ValueError): raise APIError(f'{method}: network or response error') from None
+    except (OSError,ValueError,http.client.HTTPException): raise APIError(f'{method}: network or response error') from None
     if not result.get('ok'): raise APIError(method+' failed')
     return result.get('result')
 
@@ -290,7 +291,7 @@ def fetch_avatar(url):
         with Image.open(io.BytesIO(raw)) as im:
             if im.width*im.height>16_000_000: return None
             return ImageOps.fit(ImageOps.exif_transpose(im).convert('RGB'),(180,180),method=Image.Resampling.LANCZOS)
-    except (OSError,ValueError,Image.DecompressionBombError): return None
+    except (OSError,ValueError,http.client.HTTPException,Image.DecompressionBombError): return None
 
 def profile_card(username,o):
     W,H=1000,600
@@ -423,7 +424,7 @@ def deliver_pending():
             else:
                 req=urllib.request.Request(hook,data=json.dumps({'content':r['detail'],'allowed_mentions':{'parse':[]}}).encode(),headers={'Content-Type':'application/json','User-Agent':'BEAX Monitoring'})
                 with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open(req,timeout=10):pass
-        except (APIError,OSError):
+        except (APIError,OSError,http.client.HTTPException):
             attempts=r['attempts']+1
             with conn() as c:c.execute('UPDATE outbox SET attempts=?,due=?,failed=? WHERE id=?',(attempts,time.time()+min(3600,30*2**attempts),int(attempts>=8),r['id']))
         else:
@@ -818,20 +819,49 @@ def handle(update):
     if q:callback(uid,q.get('data',''))
     else:incoming(uid,m)
 
+def retry_delay(error,default=5):
+    m=re.search(r'retry after (\d+)',str(error),re.I)
+    return int(m[1])+1 if m else default
+
+def required_call(method,payload=None):
+    while True:
+        try:return tg(method,payload)
+        except APIError as e:
+            if re.search(r': (401|404) ',str(e)):
+                raise SystemExit(f'Telegram rejected the bot token ({e}). Get a valid token from @BotFather and set BOT_TOKEN.') from None
+            delay=retry_delay(e);LOG.warning('%s; retrying in %ss',e,delay);time.sleep(delay)
+
+def optional_call(method,payload):
+    try:tg(method,payload)
+    except APIError as e:LOG.warning('Optional startup step skipped: %s',e)
+
+def log_failure(where,error):
+    # Exception text can hold user input or secrets, so only APIError text is printed.
+    detail=str(error) if isinstance(error,APIError) else type(error).__name__
+    trail=' > '.join(f'{f.name}:{f.lineno}' for f in traceback.extract_tb(error.__traceback__))
+    LOG.error('%s failed: %s [%s]',where,detail,trail)
+
 def main():
     global BOT_USERNAME
     if not TOKEN or not ADMINS:raise SystemExit('Set BOT_TOKEN and ADMIN_IDS in .env before running.')
     if not DEMO and (not META_TOKEN or not all(re.fullmatch(r'[a-z0-9._]{1,30}',k) and v.isdigit() for k,v in ACCOUNTS.items()) or not re.fullmatch(r'v\d+\.\d+',VERSION)):raise SystemExit('Live mode requires META_TOKEN, META_API_VERSION and AUTHORIZED_ACCOUNTS.')
-    init();BOT_USERNAME=tg('getMe')['username'];tg('deleteWebhook',{'drop_pending_updates':False});tg('setMyName',{'name':get('brand')});tg('setMyCommands',{'commands':[{'command':c,'description':d} for c,d in [('start','Main menu'),('check','Check account'),('chkban','Ban watch (demo only)'),('chkunban','Unban watch (demo only)'),('chkpost','Post watch'),('discord','Personal Discord alerts'),('watches','My watches'),('stats','Live stats'),('panel','My panel'),('id','My Telegram ID'),('cancel','Cancel')]]})
+    init();BOT_USERNAME=required_call('getMe')['username'];LOG.info('Connected to Telegram as @%s',BOT_USERNAME)
+    required_call('deleteWebhook',{'drop_pending_updates':False});optional_call('setMyName',{'name':get('brand')});optional_call('setMyCommands',{'commands':[{'command':c,'description':d} for c,d in [('start','Main menu'),('check','Check account'),('chkban','Ban watch (demo only)'),('chkunban','Unban watch (demo only)'),('chkpost','Post watch'),('discord','Personal Discord alerts'),('watches','My watches'),('stats','Live stats'),('panel','My panel'),('id','My Telegram ID'),('cancel','Cancel')]]})
     threading.Thread(target=scheduler,daemon=True).start();offset=0;LOG.info('BEAX started in %s mode','demo' if DEMO else 'live')
     while True:
         try:
             # request timeout is 15 seconds; long poll waits at most 10.
             for u in tg('getUpdates',{'offset':offset,'timeout':10,'allowed_updates':['message','callback_query']}) or []:
                 offset=u['update_id']+1
+                LOG.info('Update %s received',offset-1)
                 try:handle(u)
-                except Exception:LOG.error('Update handler failed (details redacted)')
-        except APIError:LOG.warning('Polling failed; retrying');time.sleep(5)
+                except Exception as e:log_failure('Update handler',e)
+        except APIError as e:
+            delay=retry_delay(e);LOG.warning('Polling failed: %s; retrying in %ss',e,delay)
+            if ': 409 ' in str(e):
+                if 'webhook' in str(e).lower():optional_call('deleteWebhook',{'drop_pending_updates':False})
+                else:LOG.warning('Another process is polling this bot token. Stop the other copy or revoke the token in @BotFather.')
+            time.sleep(delay)
 # Lightweight web server for hosting-platform liveness checks.
 app = Flask(__name__)
 
