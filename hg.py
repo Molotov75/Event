@@ -1,7 +1,8 @@
 # BEAX Monitoring — standalone v1.4 build
 # Python 3.10+; install: python -m pip install -r requirements.txt
 # Run: python hg.py
-# Live mode by default: an admin adds one shared Instagram session in Admin Panel > Session. DEMO_MODE=1 enables simulated data.
+# Live mode by default: lookups run logged out first; a shared session in Admin Panel > Session is an optional backup.
+# IG_MODE=session uses only that session. DEMO_MODE=1 enables simulated data.
 # Fresh registration is closed; owner can grant access using /grant.
 # Runtime SQLite database and webhook encryption key are generated locally.
 import os, json, time, re, sqlite3, html, logging, threading, urllib.request, urllib.parse, urllib.error, io
@@ -312,6 +313,8 @@ IG_WEB={'url':'https://i.instagram.com/api/v1/users/web_profile_info/',
 IG_GAP=3
 IG_COOLDOWN=900
 IG_BLOCKING={'AUTH_ERROR','RATE_LIMIT','PERMISSION_ERROR'}
+IG_SESSION_FAULTS={'AUTH_ERROR','PERMISSION_ERROR'}  # these belong to one session, so the next one takes over
+MAX_SESSIONS=10
 
 def clean_session(raw):
     value=raw.strip().removeprefix('sessionid=').rstrip(';').strip().strip('"').replace(':','%3A').replace('%3a','%3A')
@@ -345,14 +348,17 @@ def pinned_proxy(raw):
     auth=u.netloc.rsplit('@',1)[0]+'@' if '@' in u.netloc else ''
     return f'http://{auth}{"["+address+"]" if ":" in address else address}:{u.port}'
 
-def instagram_request(url,headers,proxy):
-    # A configured proxy is mandatory for that user: failures never fall back to a direct connection.
+def instagram_fetch(url,headers,proxy,timeout=15,limit=4*1024*1024):
+    # A configured proxy is mandatory: failures never fall back to a direct connection.
     handler=urllib.request.ProxyHandler({'https':pinned_proxy(proxy)} if proxy else {})
     opener=urllib.request.build_opener(handler,NoRedirect())
-    with opener.open(urllib.request.Request(url,headers=headers),timeout=15) as r:
-        raw=r.read(2*1024*1024+1)
-    if len(raw)>2*1024*1024:raise ValueError('response too large')
-    return json.loads(raw)
+    with opener.open(urllib.request.Request(url,headers=headers),timeout=timeout) as r:
+        raw=r.read(limit+1)
+    if len(raw)>limit:raise ValueError('response too large')
+    return raw.decode('utf-8','replace')
+
+def instagram_request(url,headers,proxy):
+    return json.loads(instagram_fetch(url,headers,proxy,limit=2*1024*1024))
 
 def parse_web_profile(username,payload):
     data=payload.get('data') if isinstance(payload,dict) else None
@@ -372,8 +378,15 @@ def parse_web_profile(username,payload):
         if type(count) is int and count>=0:result[target]=count
     return result
 
+def log_lookup(username,source,result):
+    # Sessions and proxy logins are never part of these values.
+    if result is None:outcome='not found (unconfirmed)'
+    elif result.get('health')=='OK':outcome=result.get('state','OK')
+    else:outcome=f'{result.get("health")}: {result.get("reason","")}'
+    LOG.info('Lookup @%s via %s -> %s',username,source,outcome)
+
 class SessionProvider:
-    """Read-only profile lookups with the admin's shared session and proxy, paced and cooled down as one client."""
+    """Read-only profile lookups with the admin's shared sessions and proxy. Sessions take turns at one shared pace."""
     def __init__(self):
         self.guard=threading.Lock();self.states={}
 
@@ -381,7 +394,7 @@ class SessionProvider:
         with self.guard:self.states.pop(uid,None)
 
     def _state(self,uid):
-        with self.guard:return self.states.setdefault(uid,{'lock':threading.RLock(),'cache':{},'last':0.0,'until':0.0,'blocked':None})
+        with self.guard:return self.states.setdefault(uid,{'lock':threading.RLock(),'cache':{},'last':0.0,'until':0.0,'blocked':None,'turn':0,'rest':{},'warned':set()})
 
     def _lookup(self,state,username,session,proxy):
         wait=state['last']+IG_GAP-time.monotonic()
@@ -406,28 +419,208 @@ class SessionProvider:
             return error_result('PROXY_ERROR' if proxy else 'NETWORK_ERROR','Could not connect through your proxy.' if proxy else 'Could not reach Instagram.')
         finally:state['last']=time.monotonic()
 
-    def observe(self,uid,username,session,proxy):
+    def _try(self,state,username,session,proxy):
+        result=self._lookup(state,username,session,proxy)
+        if result is not None:return result
+        # "Not found" only counts when a known account still resolves with the same session.
+        control=None if username==IG_WEB['control'] else self._lookup(state,IG_WEB['control'],session,proxy)
+        if control and control.get('health')=='OK':
+            return {'username':username,'state':'UNAVAILABLE','health':'OK','observed_at':time.time(),'source':'session',
+                    'reason':'Profile not found. It may be banned, disabled, deleted or renamed; Instagram does not say which.'}
+        return control if control else error_result('QUERY_ERROR','Could not confirm the lookup. Account status is unknown.')
+
+    def _note(self,state,session,result):
+        if result['health'] in IG_SESSION_FAULTS:state['rest'][session]=(time.time()+IG_COOLDOWN,result)
+        elif result['health']=='RATE_LIMIT':
+            # The limit may belong to the IP or proxy, so another session must not carry on through it.
+            state['until']=time.time()+IG_COOLDOWN;state['blocked']=result
+        elif result['health']=='OK':state['rest'].pop(session,None);state['warned'].discard(session)
+
+    def resting(self,uid,session):
+        entry=self._state(uid)['rest'].get(session)
+        return entry[1] if entry and time.time()<entry[0] else None
+
+    def probe(self,uid,username,session,proxy):
+        """One uncached lookup with one chosen session, for the admin's test button."""
+        state=self._state(uid)
+        with state['lock']:
+            result=self._try(state,username,session,proxy);self._note(state,session,result)
+            log_lookup(username,'session test',result)
+            return dict(result)
+
+    def observe(self,uid,username,sessions,proxy,on_fault=None):
+        if isinstance(sessions,str):sessions=[sessions]
+        if not sessions:return error_result('NO_SESSION','No Instagram session is saved.')
         state=self._state(uid)
         with state['lock']:
             now=time.time();old=state['cache'].get(username)
             if old and now-old['observed_at']<60:return dict(old)
             if now<state['until']:return dict(state['blocked'])
-            result=self._lookup(state,username,session,proxy)
-            if result is None:
-                # "Not found" only counts when a known account still resolves with the same session.
-                control=None if username==IG_WEB['control'] else self._lookup(state,IG_WEB['control'],session,proxy)
-                if control and control.get('health')=='OK':
-                    result={'username':username,'state':'UNAVAILABLE','health':'OK','observed_at':time.time(),'source':'session',
-                            'reason':'Profile not found. It may be banned, disabled, deleted or renamed; Instagram does not say which.'}
-                else:
-                    result=control if control else error_result('QUERY_ERROR','Could not confirm the lookup. Account status is unknown.')
-            if result['health'] in IG_BLOCKING:
-                state['until']=time.time()+IG_COOLDOWN;state['blocked']=result
+            ready=[x for x in sessions if not self.resting(uid,x)]
+            result=None
+            if ready:
+                start=state['turn']%len(ready);state['turn']+=1
+                for session in ready[start:]+ready[:start]:
+                    result=self._try(state,username,session,proxy);self._note(state,session,result)
+                    log_lookup(username,f'session #{sessions.index(session)+1}',result)
+                    if result['health'] not in IG_SESSION_FAULTS:break
+                    if on_fault and len(sessions)>1 and session not in state['warned']:
+                        state['warned'].add(session);on_fault(sessions.index(session)+1,result)
+                    if time.time()<state['until']:break
+            if all(self.resting(uid,x) for x in sessions):
+                # Nothing left to rotate to: wait for the first session to finish resting.
+                until,blocked=min((state['rest'][x] for x in sessions),key=lambda r:r[0])
+                state['until']=until;state['blocked']=blocked
+                if result is None:result=blocked
+            if result is None:return error_result('PROVIDER_ERROR','A resting session just became ready. Try again.')
             if len(state['cache'])>500:state['cache'].clear()
             state['cache'][username]=result
             return dict(result)
 
 SESSIONS=SessionProvider()
+
+# Logged-out lookups. No account, cookie or session is sent. These pages are undocumented and unverified live.
+IG_MODE='session' if os.getenv('IG_MODE','public').strip().lower()=='session' else 'public'
+PUBLIC_SOURCES={'web':'https://www.instagram.com/api/v1/users/web_profile_info/?username={}',
+                'api':'https://i.instagram.com/api/v1/users/web_profile_info/?username={}',
+                'page':'https://www.instagram.com/{}/',
+                'embed':'https://www.instagram.com/{}/embed/'}
+PUBLIC_TIMEOUT=8
+SESSION_RETRY=600  # background checks use the backup session at most this often per username
+
+def public_result(username,**fields):
+    return {'username':username,'state':'ACTIVE','health':'OK','observed_at':time.time(),'source':'public',**fields}
+
+def exact_count(text):
+    # Rounded values such as 12.5K are dropped: they would look like follower changes.
+    return int(text.replace(',','')) if re.fullmatch(r'\d{1,3}(?:,\d{3})+|\d+',text) else None
+
+def meta_content(body,prop):
+    for tag in re.findall(r'<meta\s[^>]*>',body,re.I):
+        if re.search(r'(?:property|name)="'+re.escape(prop)+'"',tag,re.I):
+            found=re.search(r'\scontent="([^"]*)"',tag,re.I)
+            if found:return html.unescape(found.group(1))
+    return ''
+
+def parse_public_page(username,body):
+    """Profile page: a result for the requested user, None for an explicit not-found page, else unknown."""
+    title=meta_content(body,'og:title');summary=meta_content(body,'og:description')
+    if re.search(r'@'+re.escape(username)+r'(?![a-z0-9_]|\.[a-z0-9_])',title+' '+summary,re.I):
+        result=public_result(username)
+        name=title.split(' (@',1)[0].strip() if ' (@' in title else ''
+        if name:result['name']=name
+        picture=meta_content(body,'og:image')
+        if picture:result['profile_picture_url']=picture
+        for word,key in (('Followers','followers_count'),('Following','follows_count'),('Posts','media_count')):
+            found=re.search(r'(?<![\d.,])([\d.,]+[KMB]?)\s+'+word,summary,re.I)
+            value=exact_count(found.group(1)) if found else None
+            if value is not None:result[key]=value
+        return result
+    heading=re.search(r'<title[^>]*>(.*?)</title>',body,re.I|re.S)
+    if '"pageID":"httpErrorPage"' in body or (heading and re.search(r"page not found|page isn(?:'|\u2019|&#39;|&#x27;)t available",heading.group(1),re.I)):return None
+    return error_result('QUERY_ERROR','The profile page had no readable profile data (often a login wall).')
+
+def parse_embed(username,body):
+    text=body.replace('\\"','"').replace('\\/','/')
+    found=re.search(r'"username"\s*:\s*"'+re.escape(username)+'"',text,re.I)
+    window=text[max(0,found.start()-4000):found.end()+4000] if found else ''
+    followers=re.search(r'(?:"followers_count"|"edge_followed_by"\s*:\s*\{\s*"count")\s*:\s*(\d+)',window)
+    if not followers:return error_result('QUERY_ERROR','The embed page had no readable profile data.')
+    result=public_result(username,followers_count=int(followers.group(1)))
+    posts=re.search(r'(?:"posts_count"|"media_count"|"edge_owner_to_timeline_media"\s*:\s*\{\s*"count")\s*:\s*(\d+)',window)
+    if posts:result['media_count']=int(posts.group(1))
+    verified=re.search(r'"is_verified"\s*:\s*(true|false)',window)
+    if verified:result['verified']=verified.group(1)=='true'
+    for field,key in (('full_name','name'),('profile_pic_url','profile_picture_url')):
+        value=re.search(r'"'+field+r'"\s*:\s*"((?:[^"\\]|\\.)*)"',window)
+        if value and value.group(1):
+            try:result[key]=json.loads('"'+value.group(1)+'"')
+            except ValueError:pass
+    return result
+
+class PublicProvider:
+    """Tries each logged-out source in turn. A source that blocks or fails is left alone for a while."""
+    def __init__(self):
+        self.lock=threading.RLock();self.last=0.0;self.reset()
+
+    def reset(self):
+        with self.lock:self.cache={};self.until={};self.strikes={};self.controls={}
+
+    def _pause(self,source,seconds):self.until[source]=time.time()+seconds
+
+    def _ask(self,source,username,proxy):
+        wait=self.last+IG_GAP-time.monotonic()
+        if wait>0:time.sleep(wait)
+        api=source in ('web','api')
+        headers={'User-Agent':IG_WEB['user_agent'],'Accept':'application/json' if api else 'text/html','Accept-Language':'en-US,en;q=0.9'}
+        if api:headers['x-ig-app-id']=IG_WEB['app_id']
+        try:
+            body=instagram_fetch(PUBLIC_SOURCES[source].format(urllib.parse.quote(username)),headers,proxy,PUBLIC_TIMEOUT)
+            if api:
+                payload=json.loads(body)
+                if isinstance(payload,dict) and (payload.get('require_login') or payload.get('status','ok')!='ok'):
+                    self._pause(source,300);return error_result('PERMISSION_ERROR','Instagram asked for a login.')
+                result=parse_web_profile(username,payload)
+                if result and result.get('health')=='OK':result['source']='public'
+            else:result=(parse_public_page if source=='page' else parse_embed)(username,body)
+            if result is None or result.get('health')=='OK':self.strikes.pop(source,None)
+            return result
+        except urllib.error.HTTPError as e:
+            if e.code==404:return None
+            if e.code==429:
+                hits=self.strikes[source]=self.strikes.get(source,0)+1
+                self._pause(source,min(1800,300*2**(hits-1)));return error_result('RATE_LIMIT','Instagram is rate limiting this IP.')
+            if e.code==407:self._pause(source,120);return error_result('PROXY_ERROR','The proxy rejected its username or password.')
+            if e.code in (301,302,303,307,308,401,403):self._pause(source,300);return error_result('PERMISSION_ERROR',f'Instagram required a login or denied the request (HTTP {e.code}).')
+            self._pause(source,120);return error_result('PROVIDER_ERROR',f'Instagram returned HTTP {e.code}.')
+        except ValueError as e:
+            text=str(e) if str(e).startswith(('Proxy','Only HTTP','Invalid proxy','Use host')) else ''
+            return error_result('PROXY_ERROR' if text else 'QUERY_ERROR',text or 'Instagram returned an unreadable response.')
+        except (OSError,http.client.HTTPException):
+            self._pause(source,120)
+            return error_result('PROXY_ERROR' if proxy else 'NETWORK_ERROR','Could not connect through the proxy.' if proxy else 'Could not reach Instagram.')
+        finally:self.last=time.monotonic()
+
+    def _control_works(self,source,proxy):
+        # "Not found" is believed only if the same source can still show an account that is known to exist.
+        if time.time()-self.controls.get(source,0)<60:return True
+        result=self._ask(source,IG_WEB['control'],proxy)
+        works=bool(result) and result.get('health')=='OK'
+        if works:self.controls[source]=time.time()
+        return works
+
+    def observe(self,username,proxy):
+        with self.lock:
+            old=self.cache.get(username)
+            if old and time.time()-old['observed_at']<60:return dict(old)
+            missing=0;failures=[];tried=False
+            for source in PUBLIC_SOURCES:
+                if time.time()<self.until.get(source,0):continue
+                tried=True;result=self._ask(source,username,proxy)
+                log_lookup(username,source,result)
+                if result is None:
+                    if username!=IG_WEB['control'] and self._control_works(source,proxy):
+                        missing+=1
+                        if missing==2:break
+                    else:failures.append(error_result('QUERY_ERROR','A "not found" answer could not be confirmed. Account status is unknown.'))
+                elif result.get('health')=='OK':
+                    self.cache[username]=result;return dict(result)
+                else:failures.append(result)
+            if not tried:
+                minutes=max(1,int((min(self.until.values())-time.time()+59)//60))
+                return {**error_result('RATE_LIMIT',f'Logged-out checks are paused. Try again in about {minutes} minute(s).'),'health':'DEFERRED'}
+            if missing:
+                result={'username':username,'state':'UNAVAILABLE','health':'OK','observed_at':time.time(),'source':'public',
+                        'reason':'Profile not found while logged out. It may be banned, disabled, deleted, renamed or hidden from logged-out visitors; Instagram does not say which.'}
+            else:
+                order=('PROXY_ERROR','RATE_LIMIT','PERMISSION_ERROR','NETWORK_ERROR','PROVIDER_ERROR','QUERY_ERROR')
+                result=min(failures,key=lambda f:order.index(f['health']) if f['health'] in order else len(order))
+            if len(self.cache)>500:self.cache.clear()
+            self.cache[username]=result
+            return dict(result)
+
+PUBLIC=PublicProvider()
+LAST_BACKUP={}
 
 SHARED=0  # one pacing, cache and cooldown state for the shared session
 
@@ -437,22 +630,48 @@ def shared_secret(column):
     try:return secret_box().decrypt(cipher.encode()).decode()
     except (ValueError,InvalidToken):return ''
 
-def has_session():return bool(shared_secret('ig_cipher'))
+def session_list():return [x for x in shared_secret('ig_cipher').split('\n') if x]
+
+def has_session():return bool(session_list())
+
+def session_id(session):return hashlib.sha256(session.encode()).hexdigest()[:10]
+
+def add_sessions(text):
+    """Adds one or more sessionid values. A new value for a saved account replaces its old one."""
+    new=[clean_session(x) for x in (text.split() or [''])]
+    sessions=session_list()
+    for value in new:
+        account=value.split('%3A',1)[0]
+        spot=next((i for i,x in enumerate(sessions) if x.split('%3A',1)[0]==account),None)
+        if spot is None:sessions.append(value)
+        else:sessions[spot]=value
+    if len(sessions)>MAX_SESSIONS:raise ValueError(f'You can save up to {MAX_SESSIONS} sessions. Remove one first.')
+    store_secret('ig_cipher','\n'.join(sessions))
+    return [x for x in sessions if x in new]
+
+def warn_session(number,o):
+    for admin_id in list(ADMINS):
+        try:send_new(admin_id,f'Instagram session #{number} was rejected ({esc(o.get("health"))}) and is resting. Other sessions are used meanwhile.\nCheck Admin Panel &gt; Account Session.')
+        except APIError:pass
+
+def public_mode():return IG_MODE=='public' and not DEMO
+
+def lookups_ready():return public_mode() or has_session()
 
 def store_secret(column,value):
     assert column in ('ig_cipher','proxy_cipher')
     before=has_session()
     setval(column,secret_box().encrypt(value.encode()).decode() if value else '')
-    if column=='ig_cipher' and before!=bool(value):
+    if column=='ig_cipher' and before!=bool(value) and not public_mode():
         # A new data source must not be compared with values from the old one.
         with conn() as c:c.execute('UPDATE watches SET baseline=NULL,candidate=NULL,hits=0,observation=NULL,sample_at=0,checked=0')
-    SESSIONS.reset(SHARED)
+    SESSIONS.reset(SHARED);PUBLIC.reset();LAST_BACKUP.clear()
 
 def allowed_kinds(uid):
-    return DEMO_KINDS if DEMO or has_session() else LIVE_KINDS
+    return DEMO_KINDS if DEMO or lookups_ready() else LIVE_KINDS
 
 def can_view(uid,username):
-    return has_session() or username in ACCOUNTS
+    return lookups_ready() or username in ACCOUNTS
 
 LOOKUP_ALERT=[-10000.0]
 def alert_admins(o):
@@ -462,15 +681,25 @@ def alert_admins(o):
         try:send_new(admin_id,f'Instagram lookups need attention ({esc(o.get("health"))}).\n{esc(o.get("reason",""))}\nCheck Admin Panel &gt; Session or Proxy.')
         except APIError:pass
 
-def observe(username,uid=None):
-    session=shared_secret('ig_cipher')
-    if session:
-        proxy=shared_secret('proxy_cipher')
-        if get('proxy_cipher') and not proxy:o=error_result('PROXY_ERROR','The saved proxy cannot be read. Add it again.')
-        else:o=SESSIONS.observe(SHARED,username,session,proxy)
-        if o.get('health') in IG_BLOCKING or o.get('health')=='PROXY_ERROR':alert_admins(o)
-        if o.get('health')!='OK' and uid is not None and uid not in ADMINS:o={**o,'reason':'Lookups are temporarily unavailable. Please try again later.'}
-        return o
+def finish_lookup(o,uid):
+    if o.get('health') in IG_BLOCKING or o.get('health')=='PROXY_ERROR':alert_admins(o)
+    if o.get('health')!='OK' and uid is not None and uid not in ADMINS:o={**o,'reason':'Lookups are temporarily unavailable. Please try again later.'}
+    return o
+
+def observe(username,uid=None,background=False):
+    session=session_list();proxy=shared_secret('proxy_cipher')
+    use_meta=not session and bool(META_TOKEN) and username in ACCOUNTS
+    if session or (public_mode() and not use_meta):
+        if get('proxy_cipher') and not proxy:return finish_lookup(error_result('PROXY_ERROR','The saved proxy cannot be read. Add it again.'),uid)
+        if not public_mode():return finish_lookup(SESSIONS.observe(SHARED,username,session,proxy,warn_session),uid)
+        o=PUBLIC.observe(username,proxy)
+        if o.get('health')!='OK' and session:
+            # The backup session is for answers the logged-out sources could not give.
+            if not background or time.monotonic()-LAST_BACKUP.get(username,-SESSION_RETRY)>=SESSION_RETRY:
+                if len(LAST_BACKUP)>2000:LAST_BACKUP.clear()
+                LAST_BACKUP[username]=time.monotonic();o=SESSIONS.observe(SHARED,username,session,proxy,warn_session)
+            else:o={**o,'health':'DEFERRED'}
+        return finish_lookup(o,uid)
     if username not in ACCOUNTS: return error_result('NO_SESSION','Instagram lookups are not set up yet. Please contact the admin.')
     if DEMO:
         state=get('demo_state','ACTIVE'); common={'state':state,'health':'OK' if state=='ACTIVE' else 'PROVIDER_ERROR','observed_at':time.time(),'demo':True}
@@ -481,7 +710,7 @@ def metric(kind,o):
     if kind in ('ban','unban'): return o['state'] if o['state'] in ('ACTIVE','UNAVAILABLE') else None
     if kind in ('health','recovery'):
         health=o.get('health')
-        return ('OK' if health=='OK' else 'ERROR') if health and health not in ('NOT_AUTHORIZED','CONFIG_ERROR','NO_SESSION') else None
+        return ('OK' if health=='OK' else 'ERROR') if health and health not in ('NOT_AUTHORIZED','CONFIG_ERROR','NO_SESSION','DEFERRED') else None
     if o['state']!='ACTIVE': return None
     key={'verify':'verified','post':'media_count','followers':'followers_count','following':'follows_count'}.get(kind)
     return o.get(key) if key else None
@@ -777,7 +1006,7 @@ def check_watch(w,o=None,alert=True):
     with conn() as c:
         cur=c.execute('SELECT * FROM watches WHERE id=? AND active=1',(w['id'],)).fetchone()
         if not cur or not access_ok(cur['owner'],c.execute('SELECT * FROM users WHERE id=?',(cur['owner'],)).fetchone()):return
-        if not o.get('demo') and sample<=cur['sample_at']:
+        if o.get('health')=='DEFERRED' or (not o.get('demo') and sample<=cur['sample_at']):  # no new answer: keep the last one
             c.execute('UPDATE watches SET checked=? WHERE id=?',(time.time(),w['id']));return
         base,cand,hits,change=transition(cur['kind'],cur['baseline'],cur['candidate'],cur['hits'],value,int(get('confirmations')))
         c.execute('UPDATE watches SET baseline=?,candidate=?,hits=?,checked=?,observation=?,sample_at=? WHERE id=?',(base,cand,hits,time.time(),json.dumps(o),sample,w['id']))
@@ -802,7 +1031,7 @@ def scheduler():
                         key=(w['owner'],w['username'])
                         if key not in cache:
                             time.sleep(.5)  # lets button and command lookups use the shared session between checks
-                            cache[key]=observe(w['username'],w['owner'])
+                            cache[key]=observe(w['username'],w['owner'],background=True)
                         check_watch(w,cache[key])
                     except Exception as e:log_failure('Watch check',e)
                 deliver_pending()
@@ -911,7 +1140,7 @@ def admin(uid):
     rows.append([button('users','agrants',label='Access Grants'),button('settings','aprofiles',label='Authorized Accounts')])
     rows.append([button('add_user','aref',label='Referrals'),button('broadcast','afj',label='Force Join')])
     rows.append([button('panel','asess',label='Account Session'),button('open','aproxy',label='Proxy')])
-    send(uid,header('ADMIN CONTROL CENTER',f'Provider: {"DEMO" if DEMO else "META"}\nMaintenance: {get("maintenance")} · Registration: {get("registration")}'),rows+[home()])
+    send(uid,header('ADMIN CONTROL CENTER',f'Provider: {"DEMO" if DEMO else "PUBLIC" if public_mode() else "SESSION" if has_session() else "META"}\nMaintenance: {get("maintenance")} · Registration: {get("registration")}'),rows+[home()])
 
 def stats(uid,all_users=False):
     where='' if all_users else ' WHERE owner=?'; args=[] if all_users else [uid]
@@ -1006,10 +1235,17 @@ def user_settings(uid,notice=''):
 def back_admin():return [button('back','admin')]
 
 def session_panel(uid,notice=''):
-    saved=bool(get('ig_cipher'))
-    body=(notice+'\n\n' if notice else '')+f'Status: {"Added" if has_session() else "Saved but unreadable" if saved else "Not added"}\n\nOne session serves every user. It gives access to that Instagram account, is stored encrypted and is never displayed. Use a separate account: shared automated lookups can get it challenged or restricted. To end the session, log it out in Instagram.'
-    rows=[[button('settings','asessset',label='Replace session' if saved else 'Add session')]]
-    if saved:rows.append([button('check','asesstest',label='Test session'),button('remove','asessdel','danger',label='Remove session')])
+    saved=bool(get('ig_cipher'));sessions=session_list()
+    states=[SESSIONS.resting(SHARED,x) for x in sessions]
+    if len(sessions)>1:status=f'{len(sessions)} added\n'+'\n'.join(f'#{n}: '+(f'resting ({esc(r["health"])})' if r else 'in rotation') for n,r in enumerate(states,1))
+    elif sessions:status='Added'+(f' · resting ({esc(states[0]["health"])})' if states[0] else '')
+    else:status='Saved but unreadable' if saved else 'Not added'
+    body=(notice+'\n\n' if notice else '')+f'Status: {status}\n\n{"Optional backup: lookups run logged out first, and sessions are used only when they get no clear answer." if public_mode() else "These sessions serve every user."} Sessions take turns. A rejected one rests for {IG_COOLDOWN//60} minutes while the others continue; a rate limit pauses all of them. Each gives access to its Instagram account, is stored encrypted and is never displayed. Use separate accounts: shared automated lookups can get them challenged or restricted. To end a session, log it out in Instagram.'
+    rows=[[button('settings','asessset',label='Add session')]]
+    if saved:rows.append([button('check','asesstest',label='Test session' if len(sessions)<2 else 'Test sessions'),button('remove','asessdel','danger',label='Remove session' if len(sessions)<2 else 'Remove all')])
+    if len(sessions)>1:
+        removers=[button('remove','asessrm:'+session_id(x),'danger',label=f'Remove #{n}') for n,x in enumerate(sessions,1)]
+        rows.extend(removers[i:i+2] for i in range(0,len(removers),2))
     return send(uid,header('ACCOUNT SESSION',body),rows+[back_admin(),home()])
 
 def proxy_panel(uid,notice=''):
@@ -1018,23 +1254,38 @@ def proxy_panel(uid,notice=''):
     if saved:
         u=parse_proxy(saved);shown=f'{u.hostname}:{u.port}'+(' with login' if u.username else '')
     elif stored:shown='Saved proxy cannot be read; add it again'
-    body=(notice+'\n\n' if notice else '')+f'Proxy: <code>{esc(shown)}</code>\nUsed for every session lookup. HTTP proxies only.'
+    body=(notice+'\n\n' if notice else '')+f'Proxy: <code>{esc(shown)}</code>\nUsed for every {"Instagram" if public_mode() else "session"} lookup. HTTP proxies only.'
     rows=[[button('settings','aproxyset',label='Replace proxy' if stored else 'Add proxy')]]
     if stored:rows.append([button('remove','aproxydel','danger',label='Remove proxy')])
     return send(uid,header('PROXY',body),rows+[back_admin(),home()])
 
-def session_status():
+def session_status(only=None):
     SESSIONS.reset(SHARED)
-    o=observe(IG_WEB['control'])
-    return 'Test passed: Instagram returned profile data.' if o.get('health')=='OK' else f'Test failed ({esc(o.get("health"))}): {esc(o.get("reason",""))}'
+    sessions=session_list();proxy=shared_secret('proxy_cipher')
+    if get('proxy_cipher') and not proxy:return 'Test failed (PROXY_ERROR): The saved proxy cannot be read. Add it again.'
+    lines=[]
+    for number,session in enumerate(sessions,1):
+        if only is not None and session not in only:continue
+        # This tests the session itself, never the logged-out sources.
+        o=SESSIONS.probe(SHARED,IG_WEB['control'],session,proxy)
+        result='Test passed: Instagram returned profile data.' if o.get('health')=='OK' else f'Test failed ({esc(o.get("health"))}): {esc(o.get("reason",""))}'
+        lines.append(result if len(sessions)==1 else f'#{number} {result}')
+        if o.get('health')=='RATE_LIMIT':
+            if number<len(sessions):lines.append('Testing stopped because of the rate limit.')
+            break
+    return '\n'.join(lines)
 
 def credential_callback(uid,data):
     if uid not in ADMINS:return
     if data=='asess':return session_panel(uid)
     if data=='asessset':
-        PENDING[uid]=('session','');return send(uid,header('ADD SESSION','Send the Instagram <code>sessionid</code> cookie value in this private chat. The bot deletes your message after reading it.'),[[button('back','asess')],home()])
+        PENDING[uid]=('session','');return send(uid,header('ADD SESSION',f'Send one or more Instagram <code>sessionid</code> cookie values in this private chat, one per line (up to {MAX_SESSIONS}). A new value for a saved account replaces its old one. The bot deletes your message after reading it.'),[[button('back','asess')],home()])
     if data=='asesstest':return session_panel(uid,session_status() if has_session() else '')
     if data=='asessdel':store_secret('ig_cipher','');audit(uid,'Removed shared session');return session_panel(uid,'Session removed.')
+    if data.startswith('asessrm:'):
+        sessions=session_list();kept=[x for x in sessions if session_id(x)!=data.split(':',1)[1]]
+        if len(kept)==len(sessions):return session_panel(uid,'That session is already gone.')
+        store_secret('ig_cipher','\n'.join(kept));audit(uid,'Removed one shared session');return session_panel(uid,'Session removed.')
     if data=='aproxy':return proxy_panel(uid)
     if data=='aproxyset':
         PENDING[uid]=('proxy','');return send(uid,header('ADD PROXY','Send your HTTP proxy in one of these forms:\n<code>host:port</code>\n<code>host:port:user:pass</code>\n<code>http://user:pass@host:port</code>\nThe bot deletes your message after reading it.'),[[button('back','aproxy')],home()])
@@ -1070,14 +1321,16 @@ def settings_input(uid,m,action,text):
     deleted=delete_input(uid,m)
     warning='' if deleted else '\nDelete your last message yourself; the bot could not.'
     try:
-        if action=='session':value=clean_session(text);column='ig_cipher'
+        added=None
+        if action=='session':added=add_sessions(text)
         else:
-            value=text.strip();u=parse_proxy(value);public_address(u.hostname,u.port);column='proxy_cipher'
+            value=text.strip();u=parse_proxy(value);public_address(u.hostname,u.port)
             if '://' not in value:value=u.geturl()
-        store_secret(column,value);audit(uid,'Saved shared '+action)
+            store_secret('proxy_cipher',value)
+        audit(uid,'Saved shared '+action)
     except ValueError as e:return send(uid,esc(e)+warning,[[button('back','asess' if action=='session' else 'aproxy')]])
     PENDING.pop(uid,None)
-    notice=('Session saved. ' if action=='session' else 'Proxy saved. ')+(session_status() if has_session() else 'Add a session to use it.')+warning
+    notice=('Session saved. ' if action=='session' else 'Proxy saved. ')+(session_status(added) if has_session() else 'It is used for lookups from now on.' if public_mode() else 'Add a session to use it.')+warning
     return (session_panel if action=='session' else proxy_panel)(uid,notice)
 
 REF_FIELDS={'ref_credits':'Reward credits','ref_needed':'Referrals per reward','ref_bonus':'Welcome bonus','ref_max':'Maximum rewards','ref_text':'Referral message'}
@@ -1279,8 +1532,8 @@ def callback(uid,data):
     if data.startswith('ask:'):
         kind=data.split(':')[1]
         if kind not in LABELS:return
-        if (kind!='check' and kind not in allowed_kinds(uid)) or (not has_session() and not ACCOUNTS):return session_required(uid)
-        PENDING[uid]=('account',kind);return send(uid,header(LABELS[kind].upper(),'Send the Instagram username or profile URL.'+('' if has_session() else '\n\n<i>Only authorized accounts are supported right now.</i>')+('\nDemo account: <code>beax_demo</code>' if DEMO and not has_session() else '')),[home()])
+        if (kind!='check' and kind not in allowed_kinds(uid)) or (not lookups_ready() and not ACCOUNTS):return session_required(uid)
+        PENDING[uid]=('account',kind);return send(uid,header(LABELS[kind].upper(),'Send the Instagram username or profile URL.'+('' if lookups_ready() else '\n\n<i>Only authorized accounts are supported right now.</i>')+('\nDemo account: <code>beax_demo</code>' if DEMO and not has_session() else '')),[home()])
     if data.startswith(('profile:','watchpick:','metrics:','actions:','create:')):
         parts=data.split(':'); action=parts[0]; name=parts[-1]
         if not re.fullmatch(r'[a-z0-9._]{1,30}',name) or not can_view(uid,name):return session_required(uid)
@@ -1337,7 +1590,7 @@ def callback(uid,data):
     # All remaining actions require an admin ID on every callback.
     if uid not in ADMINS:return
     if data=='admin':return admin(uid)
-    if data in ('asess','asessset','asesstest','asessdel','aproxy','aproxyset','aproxydel'):return credential_callback(uid,data)
+    if data in ('asess','asessset','asesstest','asessdel','aproxy','aproxyset','aproxydel') or data.startswith('asessrm:'):return credential_callback(uid,data)
     if data.startswith(('aref','afj')):return growth_callback(uid,data)
     if data=='agrants':return send(uid,header('ACCESS GRANTS','/grant &lt;Telegram ID&gt; &lt;30m|12h|7d|4w|forever&gt;\n/revoke &lt;Telegram ID&gt;\n/access &lt;Telegram ID&gt;\nExpired watches pause automatically. Renewals do not restart old watches.'),[[button('users','ausers:0',label='Manage users')],[button('back','admin')]])
     if data=='aprofiles':return send(uid,header('AUTHORIZED ACCOUNTS',f'{len(ACCOUNTS)} configured profiles.\nUse /addaccount &lt;username&gt; &lt;authorized numeric IG ID&gt; in private chat.\nRequires the server Meta access token.\nEgress proxy: {"Configured" if os.getenv("META_EGRESS_PROXY") else "Direct"}'),[[button('back','admin')]])
@@ -1591,6 +1844,7 @@ def main():
     init();BOT_USERNAME=required_call('getMe')['username'];LOG.info('Connected to Telegram as @%s',BOT_USERNAME)
     required_call('deleteWebhook',{'drop_pending_updates':False});optional_call('setMyName',{'name':get('brand')});optional_call('setMyCommands',{'commands':[{'command':c,'description':d} for c,d in [('start','Main menu'),('check','Check account'),('chkban','Ban watch'),('chkunban','Unban watch'),('chkpost','Post watch'),('discord','Personal Discord alerts'),('watches','My watches'),('stats','Live stats'),('panel','My panel'),('id','My Telegram ID'),('cancel','Cancel')]]})
     threading.Thread(target=scheduler,daemon=True).start();offset=0;LOG.info('BEAX started in %s mode','demo' if DEMO else 'live')
+    if not DEMO:LOG.info('Instagram lookups: %s','logged out first, admin session as backup' if IG_MODE=='public' else 'admin session only')
     while True:
         try:
             # request timeout is 15 seconds; long poll waits at most 10.
