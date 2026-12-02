@@ -2,9 +2,10 @@ services:
   - type: web
     name: pocketfm-bot
     runtime: python
+    plan: starter
+    pythonVersion: "3.11"
     buildCommand: pip install -r requirements.txt && apt-get install -y ffmpeg
     startCommand: python pocketfm_bot.py
-    plan: starter
     envVars:
       - key: POCKETFM_BOT_TOKEN
         value: 8705665462:AAGEqDwP8s6E3tSNSidJP1miN1jxw79HXhY
