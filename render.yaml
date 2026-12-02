@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: pocketfm-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt && apt-get install -y ffmpeg
+    startCommand: python pocketfm_bot.py
+    plan: starter
+    envVars:
+      - key: POCKETFM_BOT_TOKEN
+        value: 8705665462:AAGEqDwP8s6E3tSNSidJP1miN1jxw79HXhY
+      - key: API_ID
+        value: "8404630327"
+      - key: API_HASH
+        value: 6d19044c96341ccb3da294f878df7659
+      - key: POCKETFM_ADMIN_ID
+        value: "8786352039"
+      - key: POCKETFM_CDM_DIR
+        value: /data/cdm
+      - key: POCKETFM_SAVES_DB
+        value: /data/saves.db
+      - key: POCKETFM_ACCESS_DB
+        value: /data/access.db
+      - key: POCKETFM_KEY_CACHE
+        value: /data/keys.json
+    disk:
+      name: pocketfm-data
+      mountPath: /data
+      sizeGB: 1
