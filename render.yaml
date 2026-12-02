@@ -9,9 +9,9 @@ services:
       - key: POCKETFM_BOT_TOKEN
         value: 8705665462:AAGEqDwP8s6E3tSNSidJP1miN1jxw79HXhY
       - key: API_ID
-        value: "8404630327"
+        value: "33273205"
       - key: API_HASH
-        value: 6d19044c96341ccb3da294f878df7659
+        value: 7689254a1a42e86687a33754639d7f35
       - key: POCKETFM_ADMIN_ID
         value: "8786352039"
       - key: POCKETFM_CDM_DIR
