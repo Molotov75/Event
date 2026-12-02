@@ -76,8 +76,8 @@ keep_alive()
 # ═══════════════════════════════════════════════════════════════════════════════
 
 BOT_TOKEN  = os.environ.get("POCKETFM_BOT_TOKEN", "8705665462:AAGEqDwP8s6E3tSNSidJP1miN1jxw79HXhY")
-API_ID     = int(os.environ.get("API_ID", "8404630327"))
-API_HASH   = os.environ.get("API_HASH", "6d19044c96341ccb3da294f878df7659")
+API_ID     = int(os.environ.get("API_ID", "33273205"))
+API_HASH   = os.environ.get("API_HASH", "7689254a1a42e86687a33754639d7f35")
 ADMIN_ID   = int(os.environ.get("POCKETFM_ADMIN_ID", "8786352039"))
 
 logging.basicConfig(level=logging.INFO,
