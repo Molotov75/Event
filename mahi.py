@@ -70,7 +70,7 @@ REASON_CODE = {
 user_sessions: dict[int, list[str]]  = {}
 user_proxies:  dict[int, list[str]]  = {}   # uid → ["http://ip:port", ...]
 pending:       dict[int, dict]       = {}
-_clients:      dict[str, Client]     = {}   # session_id → Client
+_clients:      dict[str, dict]       = {}   # session_id → {sid, uid, proxy, username}
 _executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
 
 def _sess(uid: int)    -> list[str]: return user_sessions.setdefault(uid, [])
