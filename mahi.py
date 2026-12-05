@@ -10,6 +10,7 @@ from flask import Flask
 from threading import Thread
 
 from pathlib import Path
+from urllib.parse import unquote
 from telegram import (
     Update, InlineKeyboardButton, InlineKeyboardMarkup,
 )
@@ -96,7 +97,10 @@ def _instagrapi_proxy(uid: int) -> str | None:
 
 # ── ig session ────────────────────────────────────────────────────────────
 def ig_load_session(session_id: str, proxy: str | None = None) -> tuple[bool, str]:
-    path = SESSIONS_DIR / f"{session_id[:12]}.json"
+    # decode URL-encoded session IDs (e.g. %3A → :)
+    session_id_clean = unquote(session_id.strip())
+    cache_key = session_id_clean[:20].replace(":", "_")
+    path = SESSIONS_DIR / f"{cache_key}.json"
     cl = Client()
     cl.request_timeout = REQUEST_TIMEOUT
     if proxy:
@@ -104,15 +108,21 @@ def ig_load_session(session_id: str, proxy: str | None = None) -> tuple[bool, st
     try:
         if path.exists():
             cl.load_settings(path)
-            cl.login(cl.username, cl.password)
+            # re-inject cookie in case settings file lacks it
+            cl.private.cookies.update({"sessionid": session_id_clean})
+            cl.get_timeline_feed()
         else:
             cl.set_settings({})
-            cl.set_uuids(cl.generate_uuids())
-            cl.private.cookies.update({"sessionid": session_id})
+            cl.private.cookies.update({"sessionid": session_id_clean})
             cl.get_timeline_feed()
             cl.dump_settings(path)
         _clients[session_id] = cl
-        return True, cl.username
+        # resolve username from cookie-based auth
+        try:
+            username = cl.username or cl.user_info(cl.user_id).username
+        except Exception:
+            username = "unknown"
+        return True, username
     except Exception as e:
         return False, str(e)
 
