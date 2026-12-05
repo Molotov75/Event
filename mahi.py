@@ -1,8 +1,11 @@
 import asyncio
+import base64
 import io
+import json
 import logging
 import httpx
 import random
+import re
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -19,8 +22,6 @@ from telegram.ext import (
     CallbackQueryHandler, ContextTypes, filters,
 )
 from telegram.constants import ParseMode
-from instagrapi import Client
-from instagrapi.exceptions import UserNotFound, ClientError, ClientLoginRequired
 from PIL import Image, ImageDraw, ImageFont
 
 logging.basicConfig(level=logging.INFO)
@@ -96,57 +97,117 @@ def _instagrapi_proxy(uid: int) -> str | None:
     return raw
 
 # ── ig session ────────────────────────────────────────────────────────────
+# ── raw IG auth (no instagrapi login) ────────────────────────────────────
+def _parse_session(sid: str) -> tuple[dict | None, str | None]:
+    sid = sid.strip()
+    if sid.startswith("sessionid="):
+        sid = sid[len("sessionid="):]
+    if any(ord(c) <= 32 or ord(c) >= 127 or c in ';\"\\,' for c in sid):
+        return None, "invalid characters in sessionid"
+    m = re.fullmatch(r"([1-9][0-9]*)(?::|%3[aA])(.+)", sid)
+    if not m:
+        return None, "wrong format — must start with user_id + ':' or '%3A'"
+    return {"raw": sid, "uid": m.group(1)}, None
+
+def _build_auth_headers(sid: str, uid: str) -> dict:
+    tok = base64.b64encode(json.dumps({
+        "ds_user_id": uid,
+        "sessionid":  sid,
+        "should_use_header_over_cookies": True,
+    }, separators=(",", ":")).encode()).decode()
+    return {
+        "Authorization":          f"Bearer IGT:2:{tok}",
+        "Cookie":                 f"sessionid={sid}; ds_user_id={uid}",
+        "IG-INTENDED-USER-ID":    uid,
+        "X-IG-App-ID":            "124024574287414",
+        "X-Auth-Type":            "instagram",
+        "User-Agent":             "Instagram 453.0.0",
+        "Content-Type":           "application/x-www-form-urlencoded",
+        "Accept-Encoding":        "identity",
+        "X-GraphQL-Client-Library": "pando",
+    }
+
+def _ig_get(sid: str, uid: str, url: str, proxy: str | None) -> dict:
+    headers = _build_auth_headers(sid, uid)
+    proxies = {"http://": proxy, "https://": proxy} if proxy else None
+    with httpx.Client(timeout=REQUEST_TIMEOUT, proxies=proxies,
+                      follow_redirects=False) as c:
+        r = c.get(url, headers=headers)
+        r.raise_for_status()
+        return r.json()
+
+def _ig_post(sid: str, uid: str, url: str, data: dict,
+             proxy: str | None) -> dict:
+    headers = _build_auth_headers(sid, uid)
+    proxies = {"http://": proxy, "https://": proxy} if proxy else None
+    with httpx.Client(timeout=REQUEST_TIMEOUT, proxies=proxies,
+                      follow_redirects=False) as c:
+        r = c.post(url, data=data, headers=headers)
+        r.raise_for_status()
+        return r.json()
+
 def ig_load_session(session_id: str, proxy: str | None = None) -> tuple[bool, str]:
-    # decode URL-encoded session IDs (e.g. %3A → :)
-    session_id_clean = unquote(session_id.strip())
-    cache_key = session_id_clean[:20].replace(":", "_")
-    path = SESSIONS_DIR / f"{cache_key}.json"
-    cl = Client()
-    cl.request_timeout = REQUEST_TIMEOUT
-    if proxy:
-        cl.set_proxy(proxy)
+    info, err = _parse_session(session_id)
+    if err:
+        return False, err
+    sid = info["raw"]
+    uid = info["uid"]
     try:
-        if path.exists():
-            cl.load_settings(path)
-            # re-inject cookie in case settings file lacks it
-            cl.private.cookies.update({"sessionid": session_id_clean})
-            cl.get_timeline_feed()
-        else:
-            cl.set_settings({})
-            cl.private.cookies.update({"sessionid": session_id_clean})
-            cl.get_timeline_feed()
-            cl.dump_settings(path)
-        _clients[session_id] = cl
-        # resolve username from cookie-based auth
-        try:
-            username = cl.username or cl.user_info(cl.user_id).username
-        except Exception:
-            username = "unknown"
+        body = _ig_get(sid, uid,
+                       f"https://i.instagram.com/api/v1/accounts/current_user/?edit=true",
+                       proxy)
+        user = body.get("user", {})
+        username = user.get("username") or uid
+        _clients[session_id] = {"sid": sid, "uid": uid, "proxy": proxy,
+                                 "username": username}
         return True, username
     except Exception as e:
         return False, str(e)
 
 def ig_fetch_profile(username: str, uid: int = 0) -> dict | None:
     proxy = _instagrapi_proxy(uid) if uid else None
+    # pick any loaded session for auth, or go unauthed
     cl = next(iter(_clients.values()), None)
-    if not cl:
-        cl = Client()
-        cl.request_timeout = REQUEST_TIMEOUT
-        if proxy:
-            cl.set_proxy(proxy)
     try:
-        info = cl.user_info_by_username_v1(username)
+        if cl:
+            sid, ig_uid = cl["sid"], cl["uid"]
+            body = _ig_get(sid, ig_uid,
+                           f"https://i.instagram.com/api/v1/users/web_profile_info/"
+                           f"?username={username}",
+                           proxy)
+            u = body.get("data", {}).get("user") or {}
+        else:
+            # unauthenticated web endpoint
+            proxies = {"http://": proxy, "https://": proxy} if proxy else None
+            with httpx.Client(timeout=REQUEST_TIMEOUT, proxies=proxies,
+                               follow_redirects=True) as c:
+                r = c.get(
+                    f"https://www.instagram.com/{username}/?__a=1&__d=dis",
+                    headers={"User-Agent": "Instagram 453.0.0"},
+                )
+                r.raise_for_status()
+                u = r.json().get("graphql", {}).get("user") or {}
+
+        if not u:
+            return None
+
+        # normalise between authed + unauthed response shapes
+        edge_media = u.get("edge_owner_to_timeline_media") or                      u.get("media") or {}
         return {
-            "user_id":    str(info.pk),
-            "username":   info.username,
-            "full_name":  info.full_name or "—",
-            "bio":        (info.biography or "").strip(),
-            "followers":  info.follower_count,
-            "following":  info.following_count,
-            "posts":      info.media_count,
-            "is_private": info.is_private,
-            "is_verified":info.is_verified,
-            "pic_url":    str(info.profile_pic_url_hd or info.profile_pic_url),
+            "user_id":    str(u.get("id") or u.get("pk") or ""),
+            "username":   u.get("username", username),
+            "full_name":  u.get("full_name") or "—",
+            "bio":        (u.get("biography") or "").strip(),
+            "followers":  (u.get("edge_followed_by") or
+                           u.get("follower_count") or {}).get("count", 0),
+            "following":  (u.get("edge_follow") or
+                           u.get("following_count") or {}).get("count", 0),
+            "posts":      (edge_media.get("count") or
+                           u.get("media_count") or 0),
+            "is_private": bool(u.get("is_private")),
+            "is_verified":bool(u.get("is_verified")),
+            "pic_url":    u.get("profile_pic_url_hd") or
+                          u.get("profile_pic_url") or "",
         }
     except Exception:
         return None
@@ -155,13 +216,28 @@ def _report_once(session_id: str, user_id: str, reason_key: str) -> bool:
     cl = _clients.get(session_id)
     if not cl:
         return False
+    sid, uid, proxy = cl["sid"], cl["uid"], cl.get("proxy")
     for attempt in range(RETRY_ATTEMPTS):
         try:
-            cl.user_report(user_id, REASON_CODE.get(reason_key, 1))
-            return True
-        except ClientLoginRequired:
-            return False        # session dead, don't retry
-        except ClientError:
+            body = _ig_post(sid, uid,
+                f"https://i.instagram.com/api/v1/users/{user_id}/flag/",
+                {
+                    "source_name":    "profile",
+                    "reason_id":      str(REASON_CODE.get(reason_key, 1)),
+                    "frx_context":    "",
+                },
+                proxy,
+            )
+            # IG returns {"status":"ok"} on success
+            if body.get("status") == "ok" or body.get("success"):
+                return True
+            # checkpoint / login wall
+            if body.get("message") in ("checkpoint_required", "login_required"):
+                return False
+            return False
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code in (401, 403):
+                return False   # dead session, stop retrying
             if attempt < RETRY_ATTEMPTS - 1:
                 time.sleep(1.5 * (attempt + 1))
         except Exception:
