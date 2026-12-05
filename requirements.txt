@@ -1,5 +1,5 @@
-PyroTGFork==2.1.26
-pywidevine==1.8.0
-requests==2.32.3
-flask==3.1.0
-tgcrypto==1.2.5
+python-telegram-bot==20.7
+instagrapi
+pillow
+httpx
+flask
