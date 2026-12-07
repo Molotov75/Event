@@ -1,665 +1,634 @@
-import asyncio
-import base64
-import io
-import json
+"""Single-file Telegram link bot with SQLite and Render HTTP health checks.
+Install: pip install -r requirements.txt
+Environment: BOT_TOKEN, ADMIN_IDS, optional DB_PATH and PORT.
+Run: python bot.py
+"""
 import logging
-import httpx
-import random
+import os
 import re
-import time
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from flask import Flask
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from dotenv import load_dotenv
+from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard
+from telegram.error import TelegramError
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
+
 from threading import Thread
 
-from pathlib import Path
-from urllib.parse import unquote
-from telegram import (
-    Update, InlineKeyboardButton, InlineKeyboardMarkup,
-)
-from telegram.ext import (
-    ApplicationBuilder, CommandHandler, MessageHandler,
-    CallbackQueryHandler, ContextTypes, filters,
-)
-from telegram.constants import ParseMode
-from PIL import Image, ImageDraw, ImageFont
+import json
+import secrets
+import sqlite3
 
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger(__name__)
-
-# ── config ────────────────────────────────────────────────────────────────
-TOKEN    = "9071191364:AAEwLt9ifbn60xtUA8_wcT8mDvWsd_FjBxM"
-OWNER_ID = 8404630327
-
-SESSIONS_DIR = Path("sessions")
-SESSIONS_DIR.mkdir(exist_ok=True)
-
-MAX_WORKERS       = 8      # parallel report threads
-REPORT_DELAY_MIN  = 1.2    # seconds between reports per session
-REPORT_DELAY_MAX  = 2.8
-RETRY_ATTEMPTS    = 3      # retries per failed report
-REQUEST_TIMEOUT   = 15     # httpx / instagrapi timeout
-
-REPORT_REASONS = {
-    "🚫 Spam":          "spam",
-    "😡 Hate Speech":   "hate",
-    "🔞 Nudity":        "nudity",
-    "⚔️ Violence":      "violence",
-    "👊 Bullying":      "bullying",
-    "❌ False Info":    "false_info",
-    "💸 Scam / Fraud":  "scam",
-    "🏷 Impersonation": "impersonation",
-    "🧠 Self-Harm":     "self_harm",
-    "🚨 Terrorism":     "terrorism",
+DEFAULTS = {
+    'welcome': 'Welcome! Open a shared link to retrieve its content. Use /help for commands.',
+    'join_text': 'Please join the required channels, then tap Verify membership.',
+    'verify_button': '✅ Verify membership',
+    'open_button': '🔗 Open destination',
+    'missing_text': 'This link does not exist or has been removed.',
+    'delivered_text': 'Here is your requested content:',
+    'force_join': 'on',
 }
+CODE_RE = re.compile(r'[A-Za-z0-9_-]{3,48}\Z')
 
-REASON_CODE = {
-    "spam":          1,
-    "hate":          2,
-    "nudity":        8,
-    "violence":      9,
-    "bullying":      14,
-    "false_info":    10,
-    "scam":          19,
-    "impersonation": 20,
-    "self_harm":     13,
-    "terrorism":     18,
-}
 
-# ── in-memory state ───────────────────────────────────────────────────────
-user_sessions: dict[int, list[str]]  = {}
-user_proxies:  dict[int, list[str]]  = {}   # uid → ["http://ip:port", ...]
-pending:       dict[int, dict]       = {}
-_clients:      dict[str, dict]       = {}   # session_id → {sid, uid, proxy, username}
-_executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
-
-def _sess(uid: int)    -> list[str]: return user_sessions.setdefault(uid, [])
-def _proxies(uid: int) -> list[str]: return user_proxies.setdefault(uid, [])
-
-# ── proxy helpers ─────────────────────────────────────────────────────────
-def _pick_proxy(uid: int) -> dict | None:
-    pool = _proxies(uid)
-    if not pool:
-        return None
-    raw = random.choice(pool)
-    # normalise — accept ip:port or full scheme://ip:port
-    if not raw.startswith("http"):
-        raw = f"http://{raw}"
-    return {"http://": raw, "https://": raw}
-
-def _instagrapi_proxy(uid: int) -> str | None:
-    pool = _proxies(uid)
-    if not pool:
-        return None
-    raw = random.choice(pool)
-    if not raw.startswith("http"):
-        raw = f"http://{raw}"
-    return raw
-
-# ── ig session ────────────────────────────────────────────────────────────
-# ── raw IG auth (no instagrapi login) ────────────────────────────────────
-def _parse_session(sid: str) -> tuple[dict | None, str | None]:
-    sid = sid.strip()
-    if sid.startswith("sessionid="):
-        sid = sid[len("sessionid="):]
-    if any(ord(c) <= 32 or ord(c) >= 127 or c in ';\"\\,' for c in sid):
-        return None, "invalid characters in sessionid"
-    m = re.fullmatch(r"([1-9][0-9]*)(?::|%3[aA])(.+)", sid)
-    if not m:
-        return None, "wrong format — must start with user_id + ':' or '%3A'"
-    return {"raw": sid, "uid": m.group(1)}, None
-
-def _build_auth_headers(sid: str, uid: str) -> dict:
-    tok = base64.b64encode(json.dumps({
-        "ds_user_id": uid,
-        "sessionid":  sid,
-        "should_use_header_over_cookies": True,
-    }, separators=(",", ":")).encode()).decode()
-    return {
-        "Authorization":          f"Bearer IGT:2:{tok}",
-        "Cookie":                 f"sessionid={sid}; ds_user_id={uid}",
-        "IG-INTENDED-USER-ID":    uid,
-        "X-IG-App-ID":            "124024574287414",
-        "X-Auth-Type":            "instagram",
-        "User-Agent":             "Instagram 453.0.0",
-        "Content-Type":           "application/x-www-form-urlencoded",
-        "Accept-Encoding":        "identity",
-        "X-GraphQL-Client-Library": "pando",
-    }
-
-def _ig_get(sid: str, uid: str, url: str, proxy: str | None) -> dict:
-    headers = _build_auth_headers(sid, uid)
-    proxies = {"http://": proxy, "https://": proxy} if proxy else None
-    with httpx.Client(timeout=REQUEST_TIMEOUT, proxies=proxies,
-                      follow_redirects=False) as c:
-        r = c.get(url, headers=headers)
-        r.raise_for_status()
-        return r.json()
-
-def _ig_post(sid: str, uid: str, url: str, data: dict,
-             proxy: str | None) -> dict:
-    headers = _build_auth_headers(sid, uid)
-    proxies = {"http://": proxy, "https://": proxy} if proxy else None
-    with httpx.Client(timeout=REQUEST_TIMEOUT, proxies=proxies,
-                      follow_redirects=False) as c:
-        r = c.post(url, data=data, headers=headers)
-        r.raise_for_status()
-        return r.json()
-
-def ig_load_session(session_id: str, proxy: str | None = None) -> tuple[bool, str]:
-    info, err = _parse_session(session_id)
-    if err:
-        return False, err
-    sid = info["raw"]
-    uid = info["uid"]
+def validate_url(value):
+    if not isinstance(value, str) or not value or len(value) > 1800 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value) or '\\' in value:
+        raise ValueError('Enter one valid HTTP or HTTPS URL, up to 1800 characters.')
     try:
-        body = _ig_get(sid, uid,
-                       f"https://i.instagram.com/api/v1/accounts/current_user/?edit=true",
-                       proxy)
-        user = body.get("user", {})
-        username = user.get("username") or uid
-        _clients[session_id] = {"sid": sid, "uid": uid, "proxy": proxy,
-                                 "username": username}
-        return True, username
-    except Exception as e:
-        return False, str(e)
+        p = urlsplit(value)
+        if p.scheme not in ('http', 'https') or not p.hostname or p.username is not None or p.password is not None:
+            raise ValueError()
+        _ = p.port
+        if any(c in p.hostname for c in '%/\\') or '.' not in p.hostname:
+            raise ValueError()
+    except ValueError:
+        raise ValueError('Use an HTTP(S) URL with a valid domain and no embedded credentials.') from None
+    return value
 
-def ig_fetch_profile(username: str, uid: int = 0) -> dict | None:
-    proxy = _instagrapi_proxy(uid) if uid else None
-    # pick any loaded session for auth, or go unauthed
-    cl = next(iter(_clients.values()), None)
-    try:
-        if cl:
-            sid, ig_uid = cl["sid"], cl["uid"]
-            body = _ig_get(sid, ig_uid,
-                           f"https://i.instagram.com/api/v1/users/web_profile_info/"
-                           f"?username={username}",
-                           proxy)
-            u = body.get("data", {}).get("user") or {}
-        else:
-            # unauthenticated web endpoint
-            proxies = {"http://": proxy, "https://": proxy} if proxy else None
-            with httpx.Client(timeout=REQUEST_TIMEOUT, proxies=proxies,
-                               follow_redirects=True) as c:
-                r = c.get(
-                    f"https://www.instagram.com/{username}/?__a=1&__d=dis",
-                    headers={"User-Agent": "Instagram 453.0.0"},
-                )
-                r.raise_for_status()
-                u = r.json().get("graphql", {}).get("user") or {}
 
-        if not u:
-            return None
+def validate_join_url(value):
+    validate_url(value)
+    p = urlsplit(value)
+    if p.scheme != 'https' or p.netloc.lower() != 't.me' or p.query or p.fragment or not re.fullmatch(r'/(?:[A-Za-z0-9_]{5,}|\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+)', p.path):
+        raise ValueError('Use a Telegram public channel or invite link (https://t.me/...).')
+    return value
 
-        # normalise between authed + unauthed response shapes
-        edge_media = u.get("edge_owner_to_timeline_media") or                      u.get("media") or {}
-        return {
-            "user_id":    str(u.get("id") or u.get("pk") or ""),
-            "username":   u.get("username", username),
-            "full_name":  u.get("full_name") or "—",
-            "bio":        (u.get("biography") or "").strip(),
-            "followers":  (u.get("edge_followed_by") or
-                           u.get("follower_count") or {}).get("count", 0),
-            "following":  (u.get("edge_follow") or
-                           u.get("following_count") or {}).get("count", 0),
-            "posts":      (edge_media.get("count") or
-                           u.get("media_count") or 0),
-            "is_private": bool(u.get("is_private")),
-            "is_verified":bool(u.get("is_verified")),
-            "pic_url":    u.get("profile_pic_url_hd") or
-                          u.get("profile_pic_url") or "",
-        }
-    except Exception:
-        return None
 
-def _report_once(session_id: str, user_id: str, reason_key: str) -> bool:
-    cl = _clients.get(session_id)
-    if not cl:
-        return False
-    sid, uid, proxy = cl["sid"], cl["uid"], cl.get("proxy")
-    for attempt in range(RETRY_ATTEMPTS):
-        try:
-            body = _ig_post(sid, uid,
-                f"https://i.instagram.com/api/v1/users/{user_id}/flag/",
-                {
-                    "source_name":    "profile",
-                    "reason_id":      str(REASON_CODE.get(reason_key, 1)),
-                    "frx_context":    "",
-                },
-                proxy,
-            )
-            # IG returns {"status":"ok"} on success
-            if body.get("status") == "ok" or body.get("success"):
-                return True
-            # checkpoint / login wall
-            if body.get("message") in ("checkpoint_required", "login_required"):
-                return False
-            return False
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code in (401, 403):
-                return False   # dead session, stop retrying
-            if attempt < RETRY_ATTEMPTS - 1:
-                time.sleep(1.5 * (attempt + 1))
-        except Exception:
-            if attempt < RETRY_ATTEMPTS - 1:
-                time.sleep(1.0)
-    return False
+def member_is_joined(member):
+    return member.status in ('creator', 'administrator', 'member') or (member.status == 'restricted' and bool(getattr(member, 'is_member', False)))
 
-# ── parallel report engine ────────────────────────────────────────────────
-async def mass_report(
-    session_ids: list[str],
-    user_id: str,
-    reason_key: str,
-    count: int,
-    log_cb,
-) -> int:
-    if not session_ids:
-        return 0
 
-    # distribute count across sessions
-    per_session = max(1, count // len(session_ids))
-    remainder   = count - per_session * len(session_ids)
+class Store:
+    def __init__(self, path):
+        self.conn = sqlite3.connect(path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript('''
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS channels(id INTEGER PRIMARY KEY,title TEXT NOT NULL,url TEXT NOT NULL,required INTEGER NOT NULL,source INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS links(code TEXT PRIMARY KEY,kind TEXT NOT NULL,payload TEXT NOT NULL,owner INTEGER NOT NULL,editable INTEGER NOT NULL,opens INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,banned INTEGER NOT NULL DEFAULT 0);
+        ''')
+        self.conn.commit()
 
-    tasks = []
-    for i, sid in enumerate(session_ids):
-        n = per_session + (1 if i < remainder else 0)
-        tasks.append((sid, n))
+    def close(self):
+        self.conn.close()
 
-    done = 0
-    loop = asyncio.get_event_loop()
+    def setting(self, key):
+        r = self.conn.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+        return r['value'] if r else DEFAULTS.get(key, '')
 
-    async def fire_session(sid: str, n: int):
-        nonlocal done
-        for _ in range(n):
-            ok = await loop.run_in_executor(
-                _executor, _report_once, sid, user_id, reason_key)
-            if ok:
-                done += 1
-                log_cb(f"✓ …{sid[-6:]}")
+    def set(self, key, value):
+        with self.conn:
+            self.conn.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
+
+    def reset(self, key):
+        with self.conn:
+            self.conn.execute('DELETE FROM settings WHERE key=?', (key,))
+
+    def channels(self, role=None):
+        clause = {'required': ' WHERE required=1', 'source': ' WHERE source=1', None: ''}[role]
+        return self.conn.execute('SELECT * FROM channels' + clause + ' ORDER BY title,id').fetchall()
+
+    def add_channel(self, chat_id, title, url, role):
+        if role not in ('required', 'source'):
+            raise ValueError('Invalid channel role.')
+        with self.conn:
+            old = self.conn.execute('SELECT * FROM channels WHERE id=?', (chat_id,)).fetchone()
+            req = int(role == 'required' or bool(old and old['required']))
+            src = int(role == 'source' or bool(old and old['source']))
+            self.conn.execute('INSERT INTO channels VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,url=excluded.url,required=excluded.required,source=excluded.source', (chat_id,title,url,req,src))
+
+    def remove_channel(self, chat_id, role):
+        if role not in ('required','source','all'):
+            raise ValueError('Invalid role.')
+        with self.conn:
+            if role == 'all':
+                self.conn.execute('DELETE FROM channels WHERE id=?', (chat_id,))
             else:
-                log_cb(f"✗ …{sid[-6:]}")
-            await asyncio.sleep(random.uniform(REPORT_DELAY_MIN, REPORT_DELAY_MAX))
+                self.conn.execute('UPDATE channels SET '+role+'=0 WHERE id=?', (chat_id,))
+                self.conn.execute('DELETE FROM channels WHERE required=0 AND source=0')
 
-    await asyncio.gather(*[fire_session(sid, n) for sid, n in tasks])
-    return done
+    def create(self, kind, payload, owner, editable=False, alias=None):
+        if kind not in ('url','messages'):
+            raise ValueError('Invalid link type.')
+        if alias and not CODE_RE.fullmatch(alias):
+            raise ValueError('Alias must contain 3–48 letters, numbers, underscores or hyphens.')
+        for _ in range(10):
+            code = alias or secrets.token_urlsafe(9)
+            try:
+                with self.conn:
+                    self.conn.execute('INSERT INTO links(code,kind,payload,owner,editable) VALUES(?,?,?,?,?)', (code,kind,json.dumps(payload),owner,int(editable)))
+                return code
+            except sqlite3.IntegrityError:
+                if alias:
+                    raise ValueError('That alias is already taken.') from None
+        raise RuntimeError('Could not generate a unique code.')
 
-# ── card renderer ─────────────────────────────────────────────────────────
-def _font(size: int) -> ImageFont.FreeTypeFont:
-    for path in [
-        "assets/font.ttf",
-        "/system/fonts/Roboto-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    ]:
+    def get(self, code):
+        r = self.conn.execute('SELECT * FROM links WHERE code=?', (code,)).fetchone()
+        return dict(r, payload=json.loads(r['payload'])) if r else None
+
+    def replace(self, code, kind, payload):
+        with self.conn:
+            c = self.conn.execute('UPDATE links SET payload=? WHERE code=? AND kind=? AND editable=1', (json.dumps(payload),code,kind))
+            return c.rowcount == 1
+
+    def delete(self, code):
+        with self.conn:
+            return self.conn.execute('DELETE FROM links WHERE code=?', (code,)).rowcount == 1
+
+    def opened(self, code):
+        with self.conn:
+            self.conn.execute('UPDATE links SET opens=opens+1 WHERE code=?', (code,))
+
+    def recent(self, limit=15):
+        return self.conn.execute('SELECT code,kind,editable,opens FROM links ORDER BY rowid DESC LIMIT ?', (limit,)).fetchall()
+
+    def user(self, uid):
+        with self.conn:
+            self.conn.execute('INSERT OR IGNORE INTO users(id) VALUES(?)', (uid,))
+        return bool(self.conn.execute('SELECT banned FROM users WHERE id=?', (uid,)).fetchone()['banned'])
+
+    def ban(self, uid, banned):
+        with self.conn:
+            self.conn.execute('INSERT INTO users VALUES(?,?) ON CONFLICT(id) DO UPDATE SET banned=excluded.banned', (uid,int(banned)))
+
+    def stats(self):
+        return tuple(self.conn.execute(sql).fetchone()[0] for sql in ('SELECT count(*) FROM users','SELECT count(*) FROM users WHERE banned=1','SELECT count(*) FROM links','SELECT coalesce(sum(opens),0) FROM links'))
+
+
+# HTTP health service
+
+
+
+
+def create_health_app(is_ready):
+    from flask import Flask, jsonify
+    web = Flask(__name__)
+
+    @web.get('/')
+    @web.get('/health')
+    def health():
+        ready = bool(is_ready())
+        return jsonify(status='ok' if ready else 'starting_or_stopping'), 200 if ready else 503
+
+    return web
+
+
+class HealthServer:
+    def __init__(self, port, is_ready):
+        from werkzeug.serving import make_server
+        # Bind synchronously so a port conflict fails deployment visibly.
+        self.server = make_server('0.0.0.0', port, create_health_app(is_ready), threaded=True)
+        self.thread = Thread(target=self.server.serve_forever, name='health-http', daemon=True)
+
+    def start(self):
+        self.thread.start()
+        LOG.info('HTTP health endpoint listening on port %s', self.server.server_port)
+
+    def close(self):
+        if self.thread.is_alive():
+            self.server.shutdown()
+            self.thread.join(timeout=5)
+        self.server.server_close()
+
+
+# Telegram handlers
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+logging.getLogger('httpx').setLevel(logging.WARNING)  # Do not log token-bearing HTTP URLs.
+LOG = logging.getLogger('linkbot')
+MAX_MESSAGES = 30
+MAX_REQUIRED = 10
+USER_COMMANDS = [('start','Open bot or shared link'),('help','Show help')]
+ADMIN_COMMANDS = [('admin','Open control panel'),('shortener','Create a short URL'),('genlink','Store one or more messages'),('universal_link','Create reusable message link'),('special_link','Create editable message link'),('batch','Store a range from a source channel'),('settings','Customize bot'),('channels','Manage channels'),('storage','Set archive channel'),('done','Finish storing messages'),('cancel','Cancel current task'),('links','Show recent links'),('editlink','Replace an editable link'),('delete','Remove a link'),('stats','Show statistics'),('ban','Block a user'),('unban','Unblock a user'),('brand','Customize Telegram branding'),('reset','Restore a default setting')]
+
+
+def db(c): return c.application.bot_data['db']
+def admins(c): return c.application.bot_data['admins']
+def share(c, code): return f'https://t.me/{c.bot.username}?start={code}'
+def markup(rows): return Keyboard(rows)
+def chat_ref(s): return int(s) if re.fullmatch(r'-?\d+', s) else s
+
+
+async def allowed(u,c,admin=False):
+    if not u.effective_chat or u.effective_chat.type != 'private' or not u.effective_user:
+        return False
+    uid = u.effective_user.id
+    m = u.effective_message
+    if db(c).user(uid) and uid not in admins(c):
+        await m.reply_text('Access denied.')
+        return False
+    if admin and uid not in admins(c):
+        await m.reply_text('This command is restricted to administrators.')
+        return False
+    return True
+
+
+async def reply(u,text,**kw):
+    return await u.effective_message.reply_text(text, **kw)
+
+
+async def missing_channels(c,uid):
+    if db(c).setting('force_join') != 'on':
+        return []
+    missing = []
+    for ch in db(c).channels('required'):
         try:
-            return ImageFont.truetype(path, size)
-        except Exception:
-            continue
-    return ImageFont.load_default()
+            member = await c.bot.get_chat_member(ch['id'],uid)
+            if not member_is_joined(member):
+                missing.append(ch)
+        except TelegramError:
+            # Fail closed: a permission or API error never unlocks content.
+            LOG.warning('Membership check failed for channel %s',ch['id'])
+            missing.append(ch)
+    return missing
 
-def _fmt(n: int) -> str:
-    if n >= 1_000_000: return f"{n/1_000_000:.1f}M"
-    if n >= 1_000:     return f"{n/1_000:.1f}K"
-    return str(n)
 
-def _avatar(url: str) -> Image.Image:
+async def deliver(u,c,code):
+    if not CODE_RE.fullmatch(code):
+        await reply(u,db(c).setting('missing_text')); return
+    link = db(c).get(code)
+    if not link:
+        await reply(u,db(c).setting('missing_text')); return
+    missing = await missing_channels(c,u.effective_user.id)
+    if missing:
+        rows = [[Button('Join '+ch['title'][:55],url=ch['url'])] for ch in missing]
+        rows.append([Button(db(c).setting('verify_button'),callback_data='v:'+code)])
+        await reply(u,db(c).setting('join_text'),reply_markup=markup(rows)); return
+    if link['kind'] == 'url':
+        url = link['payload']
+        await reply(u,f"{db(c).setting('delivered_text')}\n\nDestination: {url}",reply_markup=markup([[Button(db(c).setting('open_button'),url=url)]]),disable_web_page_preview=True)
+    else:
+        await reply(u,db(c).setting('delivered_text'))
+        failed = 0
+        for chat_id,msg_id in link['payload']:
+            try:
+                await c.bot.copy_message(u.effective_chat.id,chat_id,msg_id)
+            except TelegramError:
+                failed += 1
+        if failed:
+            await reply(u,f'{failed} stored message(s) could not be delivered. Contact the bot administrator.')
+            if failed == len(link['payload']): return
+    db(c).opened(code)
+
+
+async def start(u,c):
+    if not await allowed(u,c): return
+    if c.args:
+        await deliver(u,c,c.args[0]); return
+    rows = [[Button('Help',callback_data='help')]]
+    if u.effective_user.id in admins(c): rows.append([Button('Admin panel',callback_data='a:home')])
+    await reply(u,db(c).setting('welcome'),reply_markup=markup(rows))
+
+
+async def help_cmd(u,c):
+    if not await allowed(u,c): return
+    msg = 'Open a shared bot link, join any required channels, then verify membership. The bot displays the destination before you open it.'
+    if u.effective_user.id in admins(c):
+        msg += '\n\nAdmin commands:\n'+'\n'.join('/'+cmd+' — '+desc for cmd,desc in ADMIN_COMMANDS)
+    await reply(u,msg)
+
+
+async def panel(u,c,page='home'):
+    if not await allowed(u,c,True): return
+    s=db(c)
+    if page=='home':
+        rows=[[Button('🔗 Shorten URL',callback_data='a:short'),Button('📦 Store messages',callback_data='a:gen')],[Button('📢 Channels',callback_data='a:channels'),Button('⚙️ Settings',callback_data='a:settings')],[Button('📊 Stats',callback_data='a:stats'),Button('🗂 Links',callback_data='a:links')],[Button('🗄 Archive / batch',callback_data='a:storage'),Button('👤 Moderation',callback_data='a:moderation')]]
+        await reply(u,'Admin control panel',reply_markup=markup(rows))
+    elif page=='settings':
+        rows=[[Button('Force join: '+s.setting('force_join').upper(),callback_data='a:toggle')]]
+        rows += [[Button(k.replace('_',' ').title(),callback_data='a:set:'+k)] for k in DEFAULTS if k!='force_join']
+        rows += [[Button('Bot branding',callback_data='a:brand'),Button('Back',callback_data='a:home')]]
+        await reply(u,'Customize bot messages and buttons. Tap a setting to change it. Use /reset KEY to restore a default.',reply_markup=markup(rows))
+    elif page=='channels':
+        lines=['Required channels and source channels:']
+        for ch in s.channels()[:40]:
+            roles=', '.join(k for k in ('required','source') if ch[k])
+            lines.append(f"{ch['id']} | {ch['title'][:60]} | {roles}")
+        if len(lines)==1: lines.append('No channels configured.')
+        rows=[[Button('Add required',callback_data='a:add:required'),Button('Add source',callback_data='a:add:source')],[Button('Remove channel role',callback_data='a:remove'),Button('Back',callback_data='a:home')]]
+        await reply(u,'\n'.join(lines)[:3900],reply_markup=markup(rows))
+    elif page=='stats':
+        users,banned,links,opens=s.stats()
+        await reply(u,f'Users: {users}\nBanned users: {banned}\nActive links: {links}\nSuccessful deliveries: {opens}')
+    elif page=='links':
+        lines=[f"{r['code']} | {r['kind']} | opens: {r['opens']} | {'editable' if r['editable'] else 'fixed'}\n{share(c,r['code'])}" for r in s.recent()]
+        await reply(u,('\n\n'.join(lines) or 'No links yet.')[:4000],disable_web_page_preview=True)
+    elif page=='storage':
+        await reply(u,f"Archive channel: {s.setting('archive_id') or 'not configured'}\n\n/storage @channel_or_id\n/batch @source_or_id FIRST_ID LAST_ID\nAdd the source channel under Channels first. The bot must be an admin in both channels.")
+    elif page=='moderation':
+        await reply(u,'/ban USER_ID\n/unban USER_ID\nOnly configured administrators can use these commands.')
+    elif page=='brand':
+        await reply(u,'/brand name Your bot name\n/brand description Your full description\n/brand about Your short description\nChange profile photo and username using BotFather.')
+
+
+async def create_short(u,c,text):
+    parts=text.split()
+    if len(parts) not in (1,2):
+        await reply(u,'Usage: /shortener https://example.com [alias]'); return False
     try:
-        with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as c:
-            r = c.get(url)
-        return Image.open(io.BytesIO(r.content)).convert("RGBA")
-    except Exception:
-        return Image.new("RGBA", (110, 110), (40, 40, 60, 255))
+        url=validate_url(parts[0])
+        code=db(c).create('url',url,u.effective_user.id,True,parts[1] if len(parts)==2 else None)
+    except ValueError as e:
+        await reply(u,str(e)); return False
+    await reply(u,'Your short link:\n'+share(c,code),disable_web_page_preview=True); return True
 
-def build_card(profile: dict) -> bytes:
-    W, H = 720, 320
-    AV   = 110
-    PAD  = 36
 
-    card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    bg   = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ImageDraw.Draw(bg).rounded_rectangle(
-        [(0, 0), (W-1, H-1)], radius=24, fill=(14, 14, 20, 255))
-    card = Image.alpha_composite(card, bg)
-    draw = ImageDraw.Draw(card)
+async def shortener(u,c):
+    if not await allowed(u,c,True): return
+    if c.args: await create_short(u,c,' '.join(c.args))
+    else:
+        c.user_data['task']={'mode':'short'}
+        await reply(u,'Send an HTTP(S) URL and optionally an alias separated by a space. /cancel to exit.')
 
-    stripe = Image.new("RGBA", (W, 4), (0, 0, 0, 0))
-    for x in range(W):
-        t = x / W
-        stripe.putpixel((x, 0), (int(127+53*t), 0, int(255-155*t), 255))
-        stripe.putpixel((x, 1), (int(127+53*t), 0, int(255-155*t), 180))
-        stripe.putpixel((x, 2), (int(127+53*t), 0, int(255-155*t), 80))
-        stripe.putpixel((x, 3), (int(127+53*t), 0, int(255-155*t), 20))
-    card.alpha_composite(stripe, (0, 0))
 
-    ax, ay = PAD, (H - AV) // 2
-    av = _avatar(profile["pic_url"]).resize((AV, AV), Image.LANCZOS)
-    mask = Image.new("L", (AV, AV), 0)
-    ImageDraw.Draw(mask).ellipse([(0,0),(AV-1,AV-1)], fill=255)
-    circ = Image.new("RGBA", (AV, AV), (0,0,0,0))
-    circ.paste(av, mask=mask)
-    ring = Image.new("RGBA", (AV+6, AV+6), (0,0,0,0))
-    ImageDraw.Draw(ring).ellipse([(0,0),(AV+5,AV+5)],
-                                  outline=(180,0,255,255), width=3)
-    card.alpha_composite(ring, (ax-3, ay-3))
-    card.alpha_composite(circ, (ax, ay))
+async def resolve_channel(c,reference):
+    ch=await c.bot.get_chat(chat_ref(reference))
+    if ch.type!='channel': raise ValueError('Only Telegram channels are supported.')
+    me=await c.bot.get_chat_member(ch.id,c.bot.id)
+    if me.status not in ('administrator','creator'): raise ValueError('Add the bot as a channel administrator first.')
+    return ch,me
 
-    tx, ty = ax + AV + 24, ay
-    badges = ("  ✔" if profile["is_verified"] else "") + \
-             ("  🔒" if profile["is_private"] else "")
-    draw.text((tx, ty),    profile["full_name"][:28] + badges,
-              font=_font(22), fill=(240,240,255))
-    draw.text((tx, ty+30), f"@{profile['username']}",
-              font=_font(15), fill=(150,100,255))
-    bio = profile["bio"][:60] + ("…" if len(profile["bio"]) > 60 else "")
-    if bio:
-        draw.text((tx, ty+56), bio, font=_font(13), fill=(160,160,180))
 
-    sx, sy = tx, ty + 102
-    for label, val in [("POSTS",     _fmt(profile["posts"])),
-                        ("FOLLOWERS", _fmt(profile["followers"])),
-                        ("FOLLOWING", _fmt(profile["following"]))]:
-        draw.text((sx, sy),    val,   font=_font(20), fill=(200,160,255))
-        draw.text((sx, sy+26), label, font=_font(10), fill=(100,100,130))
-        sx += 130
+async def add_channel(u,c,text,role):
+    parts=text.split()
+    if not 1<=len(parts)<=2:
+        await reply(u,'Send @channel_or_numeric_id [https://t.me/invite].'); return False
+    try:
+        ch,_=await resolve_channel(c,parts[0])
+        if role=='required' and len(db(c).channels('required'))>=MAX_REQUIRED and not any(r['id']==ch.id for r in db(c).channels('required')):
+            raise ValueError(f'Maximum {MAX_REQUIRED} required channels.')
+        url=validate_join_url(parts[1]) if len(parts)==2 else ('https://t.me/'+ch.username if ch.username else '')
+        if role=='required' and not url:
+            raise ValueError('For a private required channel, supply its invite link.')
+        if ch.username and role=='required' and urlsplit(url).path.lstrip('/').lower()!=ch.username.lower() and not urlsplit(url).path.startswith(('/+','/joinchat/')):
+            raise ValueError('The public join URL must match the channel username.')
+        old=next((r for r in db(c).channels() if r['id']==ch.id),None)
+        if role=='source' and old and old['required']:
+            url=old['url']  # Adding a source role must not change its required invite link.
+        db(c).add_channel(ch.id,ch.title or str(ch.id),url,role)
+    except (TelegramError,ValueError) as e:
+        await reply(u,str(e) if isinstance(e,ValueError) else 'Cannot access channel. Check ID, bot admin rights and invite link.'); return False
+    await reply(u,f'Added {ch.title} as {role}. ID: {ch.id}'); return True
 
-    draw.text((W-PAD, H-18), "@Fuctuals  ·  @RecoveredZ",
-              font=_font(11), fill=(55,55,75), anchor="rs")
 
-    buf = io.BytesIO()
-    card.convert("RGB").save(buf, "PNG", optimize=True)
-    return buf.getvalue()
+async def channel_cmd(u,c):
+    if not await allowed(u,c,True): return
+    if not c.args: await panel(u,c,'channels'); return
+    action=c.args[0]
+    if action in ('required','source'):
+        await add_channel(u,c,' '.join(c.args[1:]),action)
+    elif action=='remove': await remove_channel(u,c,' '.join(c.args[1:]))
+    else: await reply(u,'/channels required @channel [invite]\n/channels source @channel\n/channels remove CHAT_ID required|source|all')
 
-# ── keyboards ─────────────────────────────────────────────────────────────
-def kb_main() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔍 Search Target",  callback_data="search"),
-         InlineKeyboardButton("➕ Add Session",    callback_data="add_session")],
-        [InlineKeyboardButton("🌐 Add Proxy",      callback_data="add_proxy"),
-         InlineKeyboardButton("📡 My Proxies",     callback_data="list_proxies")],
-        [InlineKeyboardButton("📋 My Sessions",    callback_data="list_sessions"),
-         InlineKeyboardButton("🗑 Clear All",      callback_data="clear_all")],
-        [InlineKeyboardButton("ℹ️ About",           callback_data="about")],
-    ])
 
-def kb_reasons(ig_uid: str) -> InlineKeyboardMarkup:
-    rows = []
-    items = list(REPORT_REASONS.items())
-    for i in range(0, len(items), 2):
-        rows.append([
-            InlineKeyboardButton(label, callback_data=f"reason|{ig_uid}|{key}")
-            for label, key in items[i:i+2]
-        ])
-    rows.append([InlineKeyboardButton("🔙 Back", callback_data="back_main")])
-    return InlineKeyboardMarkup(rows)
+async def remove_channel(u,c,text):
+    try:
+        uid,role=text.split(); db(c).remove_channel(int(uid),role)
+    except ValueError:
+        await reply(u,'Send numeric CHAT_ID followed by required, source or all.'); return False
+    await reply(u,'Channel role removed.'); return True
 
-def kb_back() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🔙 Back", callback_data="back_main")
-    ]])
 
-def kb_clear_proxies() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🗑 Clear Proxies", callback_data="clear_proxies")],
-        [InlineKeyboardButton("🔙 Back",          callback_data="back_main")],
-    ])
+async def storage(u,c):
+    if not await allowed(u,c,True): return
+    if len(c.args)!=1:
+        await panel(u,c,'storage'); return
+    try:
+        ch,me=await resolve_channel(c,c.args[0])
+        if me.status!='creator' and not getattr(me,'can_post_messages',False):
+            raise ValueError('Grant the bot permission to post messages in the archive.')
+        if getattr(ch,'has_protected_content',False):
+            raise ValueError('Choose an archive channel without protected content enabled.')
+        db(c).set('archive_id',ch.id)
+    except (TelegramError,ValueError) as e:
+        await reply(u,str(e) if isinstance(e,ValueError) else 'Could not access the archive channel.'); return
+    await reply(u,f'Archive configured: {ch.title} ({ch.id}). Keep this channel private and retain its stored posts.')
 
-# ── handlers ──────────────────────────────────────────────────────────────
-async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    name = update.effective_user.first_name
-    uid  = update.effective_user.id
-    await update.message.reply_text(
-        f"<b>⚡ Fuctuals Reporter</b>\n\n"
-        f"Hey <b>{name}</b> — mass reporting, done clean.\n"
-        f"Sessions: <b>{len(_sess(uid))}</b>  ·  "
-        f"Proxies: <b>{len(_proxies(uid))}</b>\n\n"
-        f"<i>by @Fuctuals  ·  dev @RecoveredZ</i>",
-        reply_markup=kb_main(), parse_mode=ParseMode.HTML,
-    )
 
-async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q   = update.callback_query
-    uid = q.from_user.id
-    await q.answer()
-    d   = q.data
+async def begin_messages(u,c,editable=False,replace=None):
+    if not db(c).setting('archive_id'):
+        await reply(u,'Configure a private archive with /storage first.'); return
+    c.user_data['task']={'mode':'collect','items':[],'editable':editable,'replace':replace,'archive':int(db(c).setting('archive_id'))}
+    await reply(u,f'Send or forward up to {MAX_MESSAGES} messages, files, or media. /done creates the link; /cancel exits. Only share content you have permission to distribute.')
 
-    if d == "back_main":
-        await q.message.edit_text(
-            f"<b>⚡ Fuctuals Reporter</b>\n\n"
-            f"Sessions: <b>{len(_sess(uid))}</b>  ·  "
-            f"Proxies: <b>{len(_proxies(uid))}</b>",
-            reply_markup=kb_main(), parse_mode=ParseMode.HTML,
-        )
 
-    elif d == "about":
-        await q.message.edit_text(
-            "<b>Fuctuals Reporter</b>\n\n"
-            "• Mass report Instagram accounts\n"
-            "• Session-based login — no passwords stored\n"
-            "• Proxy rotation per session\n"
-            "• Parallel report engine — up to 8 threads\n"
-            "• Auto-retry on failure\n"
-            "• Obsidian profile cards\n\n"
-            "Brand: <b>@Fuctuals</b>\n"
-            "Dev:   <b>@RecoveredZ</b> on Telegram",
-            reply_markup=kb_back(), parse_mode=ParseMode.HTML,
-        )
+async def genlink(u,c):
+    if await allowed(u,c,True): await begin_messages(u,c,editable=u.effective_message.text.split()[0].split('@')[0]=='/special_link')
 
-    elif d == "add_session":
-        ctx.user_data["awaiting"] = "session"
-        await q.message.edit_text(
-            "<b>➕ Add Session</b>\n\n"
-            "Send your Instagram <code>sessionid</code> cookie.\n\n"
-            "<i>Browser DevTools → Application → Cookies → "
-            "instagram.com → sessionid</i>",
-            reply_markup=kb_back(), parse_mode=ParseMode.HTML,
-        )
 
-    elif d == "add_proxy":
-        ctx.user_data["awaiting"] = "proxy"
-        await q.message.edit_text(
-            "<b>🌐 Add Proxies</b>\n\n"
-            "Send one proxy per line:\n"
-            "<code>ip:port\nip:port:user:pass\nhttp://ip:port</code>\n\n"
-            "Proxies rotate randomly across sessions.",
-            reply_markup=kb_back(), parse_mode=ParseMode.HTML,
-        )
+async def done(u,c):
+    if not await allowed(u,c,True): return
+    t=c.user_data.get('task',{})
+    if t.get('mode')!='collect' or not t['items']:
+        await reply(u,'No collected messages. Use /genlink first.'); return
+    if t['replace']:
+        code=t['replace']
+        if not db(c).replace(code,'messages',t['items']):
+            await reply(u,'Link no longer exists or is not editable.'); return
+    else: code=db(c).create('messages',t['items'],u.effective_user.id,t['editable'])
+    c.user_data.pop('task',None)
+    await reply(u,'Message link:\n'+share(c,code),disable_web_page_preview=True)
 
-    elif d == "list_proxies":
-        pool = _proxies(uid)
-        body = "\n".join(f"  {i+1}. <code>{p}</code>"
-                         for i, p in enumerate(pool)) if pool else "None added."
-        await q.message.edit_text(
-            f"<b>📡 Proxies ({len(pool)})</b>\n\n{body}",
-            reply_markup=kb_clear_proxies(), parse_mode=ParseMode.HTML,
-        )
 
-    elif d == "clear_proxies":
-        user_proxies[uid] = []
-        await q.message.edit_text("✅ Proxies cleared.", reply_markup=kb_main())
-
-    elif d == "list_sessions":
-        sess = _sess(uid)
-        body = "\n".join(f"  {i+1}. <code>…{s[-10:]}</code>"
-                         for i, s in enumerate(sess)) if sess else "None loaded."
-        await q.message.edit_text(
-            f"<b>📋 Sessions ({len(sess)})</b>\n\n{body}",
-            reply_markup=kb_back(), parse_mode=ParseMode.HTML,
-        )
-
-    elif d == "clear_all":
-        user_sessions[uid] = []
-        user_proxies[uid]  = []
-        await q.message.edit_text(
-            "✅ Sessions and proxies cleared.", reply_markup=kb_main())
-
-    elif d == "search":
-        ctx.user_data["awaiting"] = "target"
-        await q.message.edit_text(
-            "<b>🔍 Search Target</b>\n\nSend the Instagram username.",
-            reply_markup=kb_back(), parse_mode=ParseMode.HTML,
-        )
-
-    elif d.startswith("reason|"):
-        _, ig_uid, reason_key = d.split("|", 2)
-        sess = _sess(uid)
-        if not sess:
-            await q.message.reply_text(
-                "⚠️ Add at least one session first.",
-                reply_markup=kb_main(),
-            )
-            return
-        pending[uid] = {"user_id": ig_uid, "reason_key": reason_key}
-        ctx.user_data["awaiting"] = "count"
-        await q.message.reply_text(
-            f"<b>How many reports?</b>\n\n"
-            f"Sessions: <b>{len(sess)}</b>  ·  "
-            f"Proxies: <b>{len(_proxies(uid))}</b>\n"
-            f"Send a number (e.g. <code>50</code>).",
-            parse_mode=ParseMode.HTML,
-        )
-
-async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid  = update.effective_user.id
-    text = update.message.text.strip()
-    mode = ctx.user_data.get("awaiting")
-
-    # ── add session ──
-    if mode == "session":
-        ctx.user_data.pop("awaiting")
-        proxy = _instagrapi_proxy(uid)
-        msg   = await update.message.reply_text("⏳ Verifying session…")
-        ok, info = await asyncio.get_event_loop().run_in_executor(
-            _executor, ig_load_session, text, proxy)
-        if ok:
-            _sess(uid).append(text)
-            await msg.edit_text(
-                f"✅ Session added — <b>@{info}</b>\n"
-                f"Total: <b>{len(_sess(uid))}</b>",
-                reply_markup=kb_main(), parse_mode=ParseMode.HTML,
-            )
-        else:
-            await msg.edit_text(
-                f"❌ Invalid session.\n<code>{info}</code>",
-                reply_markup=kb_main(), parse_mode=ParseMode.HTML,
-            )
-        return
-
-    # ── add proxies ──
-    if mode == "proxy":
-        ctx.user_data.pop("awaiting")
-        lines = [l.strip() for l in text.splitlines() if l.strip()]
-        added = 0
-        for line in lines:
-            # support ip:port:user:pass → reformat
-            parts = line.split(":")
-            if len(parts) == 4 and not line.startswith("http"):
-                line = f"http://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
-            _proxies(uid).append(line)
-            added += 1
-        await update.message.reply_text(
-            f"✅ <b>{added}</b> proxy/proxies added.\n"
-            f"Total pool: <b>{len(_proxies(uid))}</b>",
-            reply_markup=kb_main(), parse_mode=ParseMode.HTML,
-        )
-        return
-
-    # ── search target ──
-    if mode == "target":
-        ctx.user_data.pop("awaiting")
-        username = text.lstrip("@").lower()
-        msg = await update.message.reply_text(
-            f"⏳ Looking up <b>@{username}</b>…", parse_mode=ParseMode.HTML)
-        profile = await asyncio.get_event_loop().run_in_executor(
-            _executor, ig_fetch_profile, username, uid)
-        if not profile:
-            await msg.edit_text("❌ User not found.", reply_markup=kb_main())
-            return
-        card = await asyncio.get_event_loop().run_in_executor(
-            _executor, build_card, profile)
-        caption = (
-            f"<b>{profile['full_name']}"
-            f"{'  ✔' if profile['is_verified'] else ''}"
-            f"{'  🔒' if profile['is_private'] else ''}</b>\n"
-            f"<code>@{profile['username']}</code>\n\n"
-            f"👥 <b>{profile['followers']:,}</b> followers  "
-            f"·  <b>{profile['following']:,}</b> following  "
-            f"·  <b>{profile['posts']:,}</b> posts\n\n"
-            f"<i>{profile['bio'][:120]}</i>"
-        )
-        await msg.delete()
-        await update.message.reply_photo(
-            photo=io.BytesIO(card),
-            caption=caption,
-            reply_markup=kb_reasons(profile["user_id"]),
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    # ── report count ──
-    if mode == "count":
-        ctx.user_data.pop("awaiting")
-        p = pending.pop(uid, None)
-        if not p:
-            await update.message.reply_text(
-                "Session expired, start over.", reply_markup=kb_main())
-            return
+async def batch(u,c):
+    if not await allowed(u,c,True): return
+    try:
+        ref,first,last=c.args; first,last=int(first),int(last)
+        if first<1 or not 1<=last-first+1<=MAX_MESSAGES: raise ValueError()
+        archive=int(db(c).setting('archive_id'))
+    except ValueError:
+        await reply(u,f'Configure /storage, then /batch @source_or_id FIRST_ID LAST_ID (maximum {MAX_MESSAGES} posts).'); return
+    try:
+        ch,_=await resolve_channel(c,ref)
+        if not any(r['id']==ch.id for r in db(c).channels('source')): raise ValueError('Add this channel as a source first.')
+        if ch.id==archive: raise ValueError('Source and archive must be different channels.')
+        if getattr(ch,'has_protected_content',False): raise ValueError('Protected source content is not supported.')
+    except (ValueError,TelegramError) as e:
+        await reply(u,str(e) if isinstance(e,ValueError) else 'Could not access source channel.'); return
+    items=[]; skipped=0
+    for i in range(first,last+1):
         try:
-            count = max(1, min(int(text), 500))
-        except ValueError:
-            await update.message.reply_text("Send a number.")
-            return
+            m=await c.bot.copy_message(archive,ch.id,i); items.append([archive,m.message_id])
+        except TelegramError: skipped+=1
+    if not items:
+        await reply(u,'No messages could be copied.'); return
+    code=db(c).create('messages',items,u.effective_user.id)
+    await reply(u,f'Copied {len(items)} messages; skipped {skipped} unavailable or unsupported posts.\n{share(c,code)}',disable_web_page_preview=True)
 
-        sess = _sess(uid)
-        msg  = await update.message.reply_text(
-            f"⚡ Firing <b>{count}</b> reports across "
-            f"<b>{len(sess)}</b> session(s) "
-            f"with <b>{len(_proxies(uid))}</b> proxy/proxies…",
-            parse_mode=ParseMode.HTML,
-        )
 
-        log_lines: list[str] = []
-        def log(line: str): log_lines.append(line)
+async def editlink(u,c):
+    if not await allowed(u,c,True): return
+    if not c.args:
+        await reply(u,'/editlink CODE [NEW_URL] — omit NEW_URL for editable message links.'); return
+    code=c.args[0]; link=db(c).get(code)
+    if not link or not link['editable']:
+        await reply(u,'Link not found or not editable.'); return
+    if link['kind']=='messages':
+        await begin_messages(u,c,True,code); return
+    if len(c.args)!=2:
+        await reply(u,'/editlink CODE NEW_URL'); return
+    try: url=validate_url(c.args[1])
+    except ValueError as e: await reply(u,str(e)); return
+    db(c).replace(code,'url',url)
+    await reply(u,'Updated: '+share(c,code),disable_web_page_preview=True)
 
-        t0   = time.time()
-        done = await mass_report(sess, p["user_id"], p["reason_key"], count, log)
-        elapsed = round(time.time() - t0, 1)
 
-        await msg.edit_text(
-            f"<b>✅ Done — {done}/{count} reports filed in {elapsed}s</b>\n\n"
-            f"<pre>{chr(10).join(log_lines[-25:])}</pre>",
-            reply_markup=kb_main(), parse_mode=ParseMode.HTML,
-        )
+async def delete(u,c):
+    if not await allowed(u,c,True): return
+    if len(c.args)!=1: await reply(u,'/delete CODE'); return
+    await reply(u,'Link removed.' if db(c).delete(c.args[0]) else 'Link not found.')
+
+
+async def moderation(u,c):
+    if not await allowed(u,c,True): return
+    cmd=u.effective_message.text.split()[0].split('@')[0]
+    try:
+        uid=int(c.args[0])
+        if len(c.args)!=1 or uid<=0 or uid in admins(c): raise ValueError()
+    except (IndexError,ValueError):
+        await reply(u,f'{cmd} USER_ID (non-admin positive numeric ID)'); return
+    db(c).ban(uid,cmd=='/ban'); await reply(u,'User blocked.' if cmd=='/ban' else 'User unblocked.')
+
+
+async def cancel(u,c):
+    if not await allowed(u,c,True): return
+    c.user_data.pop('task',None); await reply(u,'Cancelled. Previously copied archive posts remain in the archive.')
+
+
+async def reset(u,c):
+    if not await allowed(u,c,True): return
+    if len(c.args)!=1 or c.args[0] not in DEFAULTS:
+        await reply(u,'/reset KEY\nKeys: '+', '.join(DEFAULTS)); return
+    db(c).reset(c.args[0]); await reply(u,'Default restored.')
+
+
+async def brand(u,c):
+    if not await allowed(u,c,True): return
+    if len(c.args)<2 or c.args[0] not in ('name','description','about'):
+        await panel(u,c,'brand'); return
+    key=c.args[0]; value=' '.join(c.args[1:]); limit={'name':64,'description':512,'about':120}[key]
+    if len(value)>limit: await reply(u,f'Maximum {limit} characters.'); return
+    try:
+        if key=='name': await c.bot.set_my_name(value)
+        elif key=='description': await c.bot.set_my_description(value)
+        else: await c.bot.set_my_short_description(value)
+    except TelegramError:
+        await reply(u,'Telegram rejected the branding change.'); return
+    await reply(u,'Bot branding updated.')
+
+
+async def callback(u,c):
+    q=u.callback_query
+    await q.answer()
+    data=q.data or ''
+    if data=='help': await help_cmd(u,c); return
+    if data.startswith('v:'):
+        if await allowed(u,c): await deliver(u,c,data[2:])
         return
+    if not data.startswith('a:') or not await allowed(u,c,True): return
+    action=data[2:]
+    if action in ('home','settings','channels','stats','links','storage','moderation','brand'):
+        await panel(u,c,action)
+    elif action=='toggle':
+        s=db(c); s.set('force_join','off' if s.setting('force_join')=='on' else 'on'); await panel(u,c,'settings')
+    elif action=='short':
+        c.user_data['task']={'mode':'short'}; await reply(u,'Send URL [optional alias]. /cancel to exit.')
+    elif action=='gen': await begin_messages(u,c)
+    elif action.startswith('set:') and action[4:] in DEFAULTS and action[4:]!='force_join':
+        key=action[4:]; c.user_data['task']={'mode':'setting','key':key}
+        await reply(u,f"Current {key}:\n{db(c).setting(key)}\n\nSend the replacement text or /cancel.")
+    elif action in ('add:source','add:required'):
+        c.user_data['task']={'mode':'add','role':action.split(':')[1]}
+        await reply(u,'Send @channel or numeric channel ID. For private required channels append the invite URL. /cancel to exit.')
+    elif action=='remove':
+        c.user_data['task']={'mode':'remove'}; await reply(u,'Send CHAT_ID required|source|all. /cancel to exit.')
 
-    await update.message.reply_text("Use the menu.", reply_markup=kb_main())
 
-# ── keep-alive ────────────────────────────────────────────────────────────
-flask_app = Flask(__name__)
+async def receive(u,c):
+    if not await allowed(u,c): return
+    if u.effective_user.id not in admins(c): return
+    t=c.user_data.get('task')
+    if not t: return
+    mode=t['mode']; m=u.effective_message; text=m.text or ''
+    if mode=='collect':
+        if len(t['items'])>=MAX_MESSAGES:
+            await reply(u,'Limit reached. Use /done.'); return
+        if getattr(m,'has_protected_content',False):
+            await reply(u,'Protected messages are not supported.'); return
+        try:
+            copied=await c.bot.copy_message(t['archive'],m.chat_id,m.message_id)
+        except TelegramError:
+            await reply(u,'Could not copy this message. Check archive permissions or message type.'); return
+        t['items'].append([t['archive'],copied.message_id])
+        await reply(u,f"Stored {len(t['items'])}/{MAX_MESSAGES}. Send more or /done."); return
+    if not text: await reply(u,'Please send text.'); return
+    success=False
+    if mode=='short': success=await create_short(u,c,text)
+    elif mode=='add': success=await add_channel(u,c,text,t['role'])
+    elif mode=='remove': success=await remove_channel(u,c,text)
+    elif mode=='setting':
+        key=t['key']; limit=60 if key.endswith('_button') else 1500
+        if not text.strip() or len(text)>limit:
+            await reply(u,f'Enter between 1 and {limit} characters.'); return
+        db(c).set(key,text.strip()); await reply(u,'Setting saved.'); success=True
+    if success: c.user_data.pop('task',None)
 
-@flask_app.route("/")
-def home():
-    return "⚡ Fuctuals Reporter is running. Brand: @Fuctuals | Dev: @RecoveredZ", 200
 
-@flask_app.route("/health")
-def health():
-    return "OK", 200
+async def admin_panel(u,c): await panel(u,c)
+async def settings_panel(u,c): await panel(u,c,'settings')
+async def stats_panel(u,c): await panel(u,c,'stats')
+async def links_panel(u,c): await panel(u,c,'links')
 
-def _run_flask():
-    flask_app.run(host="0.0.0.0", port=10000)
 
-def keep_alive():
-    Thread(target=_run_flask, daemon=True).start()
+async def initialize(app):
+    await app.bot.set_my_commands([BotCommand(*x) for x in USER_COMMANDS])
+    for uid in app.bot_data['admins']:
+        try:
+            await app.bot.set_my_commands([BotCommand(*x) for x in USER_COMMANDS+ADMIN_COMMANDS],scope=BotCommandScopeChat(uid))
+        except TelegramError:
+            LOG.warning('Admin command menu could not be set for %s; start bot and restart, or use /admin.',uid)
 
-# ── entry ─────────────────────────────────────────────────────────────────
+
+async def errors(u,c):
+    # Avoid emitting request details, tokens or user-provided URL contents.
+    LOG.error('Update failed: %s',type(c.error).__name__)
+    if u and getattr(u,'effective_message',None):
+        try: await reply(u,'An unexpected error occurred. Please try again.')
+        except TelegramError: pass
+
+
 def main():
-    keep_alive()
-    app = ApplicationBuilder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(
-        filters.TEXT & ~filters.COMMAND, on_message))
-    print("⚡ Fuctuals Reporter online.")
-    app.run_polling(drop_pending_updates=True)
+    token=os.getenv('BOT_TOKEN','').strip()
+    try:
+        ids={int(x.strip()) for x in os.getenv('ADMIN_IDS','').split(',') if x.strip()}
+        if not ids or any(x<=0 for x in ids): raise ValueError()
+    except ValueError: raise SystemExit('Set ADMIN_IDS to comma-separated positive Telegram numeric IDs.') from None
+    if not token or ':' not in token: raise SystemExit('Set BOT_TOKEN in .env first.')
+    path=Path(os.getenv('DB_PATH','data/bot.sqlite3')); path.parent.mkdir(parents=True,exist_ok=True)
+    s=Store(path)
+    health_server=None
+    try:
+        app=Application.builder().token(token).concurrent_updates(False).post_init(initialize).build()
+        app.bot_data.update(db=s,admins=ids)
+        commands={'start':start,'help':help_cmd,'admin':admin_panel,'settings':settings_panel,'stats':stats_panel,'links':links_panel,'shortener':shortener,'genlink':genlink,'universal_link':genlink,'special_link':genlink,'done':done,'cancel':cancel,'channels':channel_cmd,'storage':storage,'batch':batch,'editlink':editlink,'delete':delete,'ban':moderation,'unban':moderation,'brand':brand,'reset':reset}
+        for name,fn in commands.items(): app.add_handler(CommandHandler(name,fn,filters=filters.ChatType.PRIVATE))
+        app.add_handler(CallbackQueryHandler(callback))
+        app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND,receive))
+        app.add_error_handler(errors)
+        # Render supplies PORT; local polling-only use needs no web server.
+        port=os.getenv('PORT') or ('10000' if os.getenv('RENDER') else '')
+        if port:
+            health_server=HealthServer(int(port), lambda: app.running and app.updater is not None and app.updater.running)
+            health_server.start()
+        app.run_polling(allowed_updates=['message','callback_query'],drop_pending_updates=False)
+    finally:
+        try:
+            if health_server is not None: health_server.close()
+        finally: s.close()
 
-if __name__ == "__main__":
-    main()
+
+if __name__=='__main__': main()
