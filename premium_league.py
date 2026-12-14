@@ -1,6 +1,6 @@
 """Premium League — standalone Telegram referral giveaway bot.
 Python 3.10+; install: pip install 'Pillow>=10.1,<13' 'Flask>=3.1,<4' 'waitress>=3.0.2,<4'
-Private copy: embedded bot token and owner ID. Do not commit or share publicly. Environment variables can override both.
+BOT_TOKEN is required from the environment; no token is stored in this file.
 OWNER_ID defaults to the configured owner; override via environment if needed.
 Start: python premium_league.py | Health check: /health
 Optional DB_PATH=/var/data/giveaway.sqlite3 with a persistent Render disk.
@@ -190,7 +190,7 @@ def render(text):
     buf=io.BytesIO(); im.convert('RGB').save(buf,format='JPEG',quality=91,optimize=True); return buf.getvalue()
 
 # TELEGRAM BOT
-import uuid, os, json, urllib.request, urllib.parse, urllib.error, time, logging, re, html, math, signal
+import uuid, os, json, urllib.request, urllib.parse, urllib.error, time, logging, re, html, math
 from datetime import datetime, timezone
 
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
@@ -216,11 +216,11 @@ class Telegram:
             body=b''.join(chunks); headers={'Content-Type':'multipart/form-data; boundary='+boundary}
         req=urllib.request.Request(self.base+method,body,headers)
         try:
-            with urllib.request.urlopen(req,timeout=40) as response: result=json.load(response)
+            with urllib.request.urlopen(req,timeout=35 if method == 'getUpdates' else 12) as response: result=json.load(response)
         except urllib.error.HTTPError as exc:
             try: result=json.loads(exc.read())
             except Exception: raise APIError(exc.code,'HTTP request failed') from None
-        except (OSError,ValueError): raise APIError(0,'Network request failed') from None
+        except (OSError,ValueError) as exc: raise APIError(0, method+': '+type(exc).__name__+': '+safe_error(exc)) from None
         if not result.get('ok'): raise APIError(result.get('error_code',0),method+': '+result.get('description','Telegram error'))
         return result['result']
 
@@ -238,6 +238,7 @@ class Bot:
         self.glass=glass
         me=api.call('getMe'); self.username=me['username']; self.bot_id=me['id']; self.pending={}; self.last_text={}
     def send(self,uid,text,rows=None,message=None):
+        self.last_text[uid]=text
         if self.glass:
             try:
                 photo=render(text)
@@ -249,7 +250,7 @@ class Bot:
                     try: return self.api.call('editMessageMedia',chat_id=uid,message_id=message,media={'type':'photo','media':'attach://card','caption':caption,'parse_mode':'HTML'},reply_markup=markup,_photo=photo)
                     except APIError as e:
                         if 'message is not modified' in str(e).lower(): return
-                        if e.code!=400: raise
+                        raise
                 return self.api.call('sendPhoto',chat_id=uid,photo='attach://card',caption=caption,parse_mode='HTML',reply_markup=markup,_photo=photo)
             except Exception as e:
                 logging.warning('Glass card unavailable: %s: %s; using text',type(e).__name__,safe_error(e))
@@ -381,6 +382,9 @@ class Bot:
             except APIError as exc:
                 if exc.code==403: self.s.mark_sent(e['id'],'winner')
                 else: logging.warning('Winner notification will retry (%s)',exc.code)
+    def acknowledge(self, uid):
+        result = self.api.call('sendMessage', chat_id=uid, text='💎 Premium League · Opening your dashboard…')
+        return result.get('message_id') if isinstance(result, dict) else None
     def handle(self,u):
         q=u.get('callback_query'); msg=q.get('message',{}) if q else u.get('message',{})
         if msg.get('chat',{}).get('type')!='private':
@@ -388,9 +392,10 @@ class Bot:
             return
         person=q['from'] if q else msg.get('from',{}); uid=person.get('id'); mid=msg.get('message_id') if q else None
         if not uid or person.get('is_bot'): return
-        self.finish()
         if q:
-            self.api.call('answerCallbackQuery',callback_query_id=q['id']); d=q.get('data',''); self.pending.pop(uid,None)
+            try: self.api.call('answerCallbackQuery',callback_query_id=q['id'])
+            except APIError as exc: logging.warning('Callback acknowledgement failed: %s',safe_error(exc))
+            d=q.get('data',''); self.pending.pop(uid,None)
             if d in ('owner','channels','addchannel','start_confirm','start_yes') or d.startswith('rc:'):
                 if uid!=self.owner: return
                 if d=='owner': return self.owner_panel(uid,mid)
@@ -416,12 +421,19 @@ class Bot:
                 if p and p['verified'] is not None:
                     self.pending[uid]='name'; return self.send(uid,'✏️ Send a nickname (2–24 characters). It will be visible to other participants. Avoid personal information.',[back()],mid)
             return
-        t=(msg.get('text') or '').strip(); cmd=t.split(maxsplit=1)[0].split('@')[0] if t else ''
+        t=msg.get('text','').strip(); cmd=t.split(maxsplit=1)[0].split('@')[0] if t else ''
         if cmd=='/text' and uid in self.last_text:
             return self.api.call('sendMessage',chat_id=uid,text=self.last_text[uid],parse_mode='HTML',link_preview_options={'is_disabled':True})
+        if cmd in ('/start', '/owner', '/ping'):
+            logging.info('Received %s command',cmd)
+        if cmd=='/ping':
+            return self.api.call('sendMessage',chat_id=uid,text='✅ Premium League is online. Polling and text replies are working.')
         if cmd=='/start':
-            self.pending.pop(uid,None); parts=t.split(maxsplit=1); return self.enter(uid,parts[1] if len(parts)>1 else None)
-        if cmd=='/owner' and uid==self.owner: self.pending.pop(uid,None); return self.owner_panel(uid)
+            self.pending.pop(uid,None); parts=t.split(maxsplit=1)
+            mid=self.acknowledge(uid)
+            return self.enter(uid,parts[1] if len(parts)>1 else None,message=mid)
+        if cmd=='/owner' and uid==self.owner:
+            self.pending.pop(uid,None); return self.owner_panel(uid,self.acknowledge(uid))
         if cmd=='/cancel': self.pending.pop(uid,None); return self.home(uid)
         if self.pending.get(uid)=='channel' and uid==self.owner:
             try: return self.add_channel(uid,t)
@@ -432,24 +444,25 @@ class Bot:
             if e: self.s.rename(e['id'],uid,t)
             self.pending.pop(uid,None); return self.profile(uid)
         return self.home(uid)
-    def run(self, heartbeat=None, stop=None):
-        # deleteWebhook clears any webhook left behind by a previous deployment/config so
-        # getUpdates (long polling) is not rejected with a 409 "terms conflict" error.
-        self.api.call('deleteWebhook',drop_pending_updates=False); offset=None
+    def run(self, heartbeat=None):
+        self.api.call('deleteWebhook',drop_pending_updates=False); offset=None; first_poll=True
+        logging.info('Webhook cleared; pending updates preserved')
         logging.info('Connected as @%s; polling startup', self.username)
-        try: self.api.call('setMyCommands',commands=[{'command':'start','description':'Open Premium League'},{'command':'text','description':'Read current card as text'},{'command':'cancel','description':'Cancel current input'}])
+        try: self.api.call('setMyCommands',commands=[{'command':'start','description':'Open Premium League'},{'command':'ping','description':'Check bot connection'},{'command':'text','description':'Read current card as text'},{'command':'cancel','description':'Cancel current input'}])
         except APIError as exc: logging.warning('Default command menu unavailable: %s',safe_error(exc))
         try:
-            self.api.call('setMyCommands',scope={'type':'chat','chat_id':self.owner},commands=[{'command':'start','description':'Open Premium League'},{'command':'owner','description':'Owner control panel'},{'command':'text','description':'Read current card as text'},{'command':'cancel','description':'Cancel current input'}])
+            self.api.call('setMyCommands',scope={'type':'chat','chat_id':self.owner},commands=[{'command':'start','description':'Open Premium League'},{'command':'ping','description':'Check bot connection'},{'command':'owner','description':'Owner control panel'},{'command':'text','description':'Read current card as text'},{'command':'cancel','description':'Cancel current input'}])
         except APIError as exc: logging.warning('Owner command menu unavailable (%s); /owner still works',exc.code)
-        poll_errors=0
-        while stop is None or not stop.is_set():
+        while True:
             try:
-                self.finish(); args={'timeout':20,'allowed_updates':['message','callback_query']}
+                args={'timeout':20,'allowed_updates':['message','callback_query']}
                 if offset is not None: args['offset']=offset
                 updates=self.api.call('getUpdates',**args)
-                poll_errors=0
                 if heartbeat: heartbeat()
+                if first_poll:
+                    logging.info('Polling connected successfully')
+                    first_poll=False
+                if updates: logging.info('Received %d Telegram update(s)',len(updates))
                 for u in updates:
                     try: self.handle(u)
                     except Exception as exc:
@@ -461,17 +474,13 @@ class Bot:
                             except APIError as reply_error: logging.warning('Error reply failed: %s',safe_error(reply_error))
                     offset=u['update_id']+1
                     if heartbeat: heartbeat()
-                    if stop is not None and stop.is_set(): break
+                try: self.finish()
+                except Exception as exc: logging.error('Event maintenance failed: %s',safe_error(exc))
             except APIError as exc:
                 logging.warning('Polling failed (%s): %s',exc.code,safe_error(exc))
                 if exc.code in (401,404): raise
-                if exc.code==409: logging.warning('Another polling process or webhook is active. Stop other copies of this bot (duplicate Render deploy, or a webhook still set elsewhere).')
-                poll_errors+=1
-                delay=min(5*poll_errors,30)
-                if stop is not None:
-                    if stop.wait(delay): break
-                else:
-                    time.sleep(delay)
+                if exc.code==409: logging.warning('Another polling process or webhook is active. Stop other copies of this bot.')
+                time.sleep(5)
 
 # HTTP HEALTH SERVICE
 """Minimal public Flask health service; never exposes bot or participant data."""
@@ -484,7 +493,6 @@ class Health:
         self.max_age, self.clock = max_age, clock
         self._last = None
         self._lock = threading.Lock()
-        self.started_at = clock()
 
     def beat(self):
         with self._lock:
@@ -494,12 +502,6 @@ class Health:
         with self._lock:
             return self._last is not None and self.clock() - self._last <= self.max_age
 
-    def status(self):
-        with self._lock:
-            if self._last is None:
-                return 'starting', self.clock() - self.started_at
-            return ('ok' if self.clock() - self._last <= self.max_age else 'stalled'), self.clock() - self._last
-
 
 def create_app(health):
     from flask import Flask, jsonify
@@ -507,79 +509,46 @@ def create_app(health):
     @app.get('/')
     @app.get('/health')
     def status():
-        state, age = health.status()
-        body = {'status': state, 'polling_age_seconds': round(age, 1)}
-        # 'starting' is expected for a short window right after boot (before the first
-        # getUpdates round-trip completes) and must not be reported as failure.
-        code = 200 if state in ('ok', 'starting') else 503
-        return jsonify(**body), code
+        ready = health.ready()
+        return jsonify(status='ok' if ready else 'unavailable'), 200 if ready else 503
     return app
 
 
 def start_server(health):
     from waitress import create_server
-    port = int(os.environ.get('PORT', '10000'))
-    server = create_server(create_app(health), host='0.0.0.0', port=port, threads=4)
+    server = create_server(create_app(health), host='0.0.0.0', port=int(os.environ.get('PORT', '10000')), threads=2)
     thread = threading.Thread(target=server.run, name='health-http', daemon=True)
     thread.start()
-    logging.info('HTTP health service listening on 0.0.0.0:%s', port)
+    logging.info('HTTP health service listening on port %s', os.environ.get('PORT', '10000'))
     return server
 
 # ENTRY POINT
 def main():
-    token = os.environ.get('BOT_TOKEN')
-    owner = os.environ.get('OWNER_ID', '8404630327')
-    # No hardcoded token fallback: an embedded token that is ever pasted, committed, or
-    # shared gets auto-revoked by Telegram's leak scanner, which silently kills the bot.
-    if not token:
-        raise SystemExit('BOT_TOKEN environment variable is not set. Set it in Render → Environment before deploying.')
-    if not owner.isdigit():
-        raise SystemExit('OWNER_ID must be a numeric Telegram user ID.')
+    token = os.environ.get('BOT_TOKEN', '').strip()
+    owner = os.environ.get('OWNER_ID', '8404630327').strip()
+    if not re.fullmatch(r'\d+:[A-Za-z0-9_-]+', token) or not owner.isdigit():
+        raise SystemExit('Set BOT_TOKEN and numeric OWNER_ID environment variables first.')
     db_path = os.environ.get('DB_PATH', 'giveaway.sqlite3')
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     health = Health()
     server = start_server(health)
     store = None
-    stop = threading.Event()
-
-    def _handle_signal(signum, _frame):
-        logging.info('Received signal %s; shutting down gracefully.', signum)
-        stop.set()
-
-    try:
-        signal.signal(signal.SIGTERM, _handle_signal)
-        signal.signal(signal.SIGINT, _handle_signal)
-    except ValueError:
-        pass  # signal() only works in the main thread of the main interpreter; ignore elsewhere.
-
     try:
         # SQLite is opened and used only by the main polling thread.
         store = Store(db_path)
-        backoff = 5
-        while not stop.is_set():
+        while True:
             try:
                 bot = Bot(Telegram(token), store, int(owner), glass=os.environ.get('GLASS_UI', '1') != '0')
-                backoff = 5  # reset after a successful connect
-                bot.run(heartbeat=health.beat, stop=stop)
+                bot.run(heartbeat=health.beat)
             except APIError as exc:
-                logging.error('Telegram startup/polling failure (%s): %s', exc.code, safe_error(exc))
-                if exc.code in (401, 404):
-                    raise SystemExit('Invalid or revoked bot token. Set a fresh BOT_TOKEN in Render.') from None
-                if stop.wait(backoff):
-                    break
-                backoff = min(backoff * 2, 60)
-            except Exception as exc:
-                # Last-resort guard: never let an unexpected error kill the whole process
-                # silently without at least logging it and attempting recovery.
-                logging.error('Unexpected failure in bot loop: %s: %s', type(exc).__name__, safe_error(exc))
-                if stop.wait(backoff):
-                    break
-                backoff = min(backoff * 2, 60)
+                logging.error('Telegram startup/polling failure (%s): %s',exc.code,safe_error(exc))
+                if exc.code in (401,404):
+                    raise SystemExit('Invalid or revoked bot token. Set BOT_TOKEN in Render.') from None
+                time.sleep(5)
     finally:
         if store is not None:
             store.db.close()
         server.close()
-        logging.info('Shutdown complete.')
 
 
 if __name__ == '__main__':
