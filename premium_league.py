@@ -107,7 +107,10 @@ def font(size, bold=False):
         if p:
             try: return ImageFont.truetype(p,size)
             except OSError: pass
-    return ImageFont.load_default(size=size)
+    try: return ImageFont.truetype("DejaVuSans.ttf", size)
+    except OSError: pass
+    try: return ImageFont.load_default(size=size)
+    except TypeError: return ImageFont.load_default()
 
 def plain(text):
     return html.unescape(re.sub(r'<[^>]*>', '', text))
@@ -191,6 +194,8 @@ import uuid, os, json, urllib.request, urllib.parse, urllib.error, time, logging
 from datetime import datetime, timezone
 
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
+def safe_error(exc):
+    return re.sub(r'\d{6,}:[A-Za-z0-9_-]{15,}', '[redacted]', str(exc))
 ESC=html.escape
 class APIError(Exception):
     def __init__(self,code,message): super().__init__(message); self.code=code
@@ -202,10 +207,12 @@ class Telegram:
             body=json.dumps(data).encode(); headers={'Content-Type':'application/json'}
         else:
             boundary=uuid.uuid4().hex; chunks=[]
+            file_field = 'photo' if method == 'sendPhoto' else 'card'
+            if method == 'sendPhoto': data.pop('photo', None)
             for key,value in data.items():
                 value=value if isinstance(value,str) else json.dumps(value,ensure_ascii=False)
                 chunks.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode())
-            chunks.extend([f'--{boundary}\r\nContent-Disposition: form-data; name="card"; filename="card.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode(),photo,f'\r\n--{boundary}--\r\n'.encode()])
+            chunks.extend([f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; filename="card.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode(),photo,f'\r\n--{boundary}--\r\n'.encode()])
             body=b''.join(chunks); headers={'Content-Type':'multipart/form-data; boundary='+boundary}
         req=urllib.request.Request(self.base+method,body,headers)
         try:
@@ -214,7 +221,7 @@ class Telegram:
             try: result=json.loads(exc.read())
             except Exception: raise APIError(exc.code,'HTTP request failed') from None
         except (OSError,ValueError): raise APIError(0,'Network request failed') from None
-        if not result.get('ok'): raise APIError(result.get('error_code',0),result.get('description','Telegram error'))
+        if not result.get('ok'): raise APIError(result.get('error_code',0),method+': '+result.get('description','Telegram error'))
         return result['result']
 
 def btn(text,data=None,url=None):
@@ -244,8 +251,8 @@ class Bot:
                         if 'message is not modified' in str(e).lower(): return
                         if e.code!=400: raise
                 return self.api.call('sendPhoto',chat_id=uid,photo='attach://card',caption=caption,parse_mode='HTML',reply_markup=markup,_photo=photo)
-            except (OSError,ValueError,APIError) as e:
-                logging.warning('Glass card unavailable: %s; using text',type(e).__name__)
+            except Exception as e:
+                logging.warning('Glass card unavailable: %s: %s; using text',type(e).__name__,safe_error(e))
         data={'chat_id':uid,'text':text,'parse_mode':'HTML','link_preview_options':{'is_disabled':True},'reply_markup':{'inline_keyboard':rows or []}}
         if message:
             try: return self.api.call('editMessageText',message_id=message,**data)
@@ -427,7 +434,9 @@ class Bot:
         return self.home(uid)
     def run(self, heartbeat=None):
         self.api.call('deleteWebhook',drop_pending_updates=False); offset=None
-        self.api.call('setMyCommands',commands=[{'command':'start','description':'Open Premium League'},{'command':'text','description':'Read current card as text'},{'command':'cancel','description':'Cancel current input'}])
+        logging.info('Connected as @%s; polling startup', self.username)
+        try: self.api.call('setMyCommands',commands=[{'command':'start','description':'Open Premium League'},{'command':'text','description':'Read current card as text'},{'command':'cancel','description':'Cancel current input'}])
+        except APIError as exc: logging.warning('Default command menu unavailable: %s',safe_error(exc))
         try:
             self.api.call('setMyCommands',scope={'type':'chat','chat_id':self.owner},commands=[{'command':'start','description':'Open Premium League'},{'command':'owner','description':'Owner control panel'},{'command':'text','description':'Read current card as text'},{'command':'cancel','description':'Cancel current input'}])
         except APIError as exc: logging.warning('Owner command menu unavailable (%s); /owner still works',exc.code)
@@ -439,10 +448,20 @@ class Bot:
                 if heartbeat: heartbeat()
                 for u in updates:
                     try: self.handle(u)
-                    except Exception as exc: logging.warning('Update failed: %s',type(exc).__name__)
+                    except Exception as exc:
+                        logging.error('Update failed: %s: %s',type(exc).__name__,safe_error(exc))
+                        msg=(u.get('callback_query') or {}).get('message') or u.get('message') or {}
+                        chat=msg.get('chat',{})
+                        if chat.get('type')=='private' and chat.get('id'):
+                            try: self.api.call('sendMessage',chat_id=chat['id'],text='Something went wrong. Please try /start again.')
+                            except APIError as reply_error: logging.warning('Error reply failed: %s',safe_error(reply_error))
                     offset=u['update_id']+1
                     if heartbeat: heartbeat()
-            except APIError as exc: logging.warning('Polling failed (%s); retrying',exc.code); time.sleep(4)
+            except APIError as exc:
+                logging.warning('Polling failed (%s): %s',exc.code,safe_error(exc))
+                if exc.code in (401,404): raise
+                if exc.code==409: logging.warning('Another polling process or webhook is active. Stop other copies of this bot.')
+                time.sleep(5)
 
 # HTTP HEALTH SERVICE
 """Minimal public Flask health service; never exposes bot or participant data."""
@@ -481,6 +500,7 @@ def start_server(health):
     server = create_server(create_app(health), host='0.0.0.0', port=int(os.environ.get('PORT', '10000')), threads=2)
     thread = threading.Thread(target=server.run, name='health-http', daemon=True)
     thread.start()
+    logging.info('HTTP health service listening on port %s', os.environ.get('PORT', '10000'))
     return server
 
 # ENTRY POINT
@@ -497,8 +517,15 @@ def main():
     try:
         # SQLite is opened and used only by the main polling thread.
         store = Store(db_path)
-        bot = Bot(Telegram(token), store, int(owner), glass=os.environ.get('GLASS_UI', '1') != '0')
-        bot.run(heartbeat=health.beat)
+        while True:
+            try:
+                bot = Bot(Telegram(token), store, int(owner), glass=os.environ.get('GLASS_UI', '1') != '0')
+                bot.run(heartbeat=health.beat)
+            except APIError as exc:
+                logging.error('Telegram startup/polling failure (%s): %s',exc.code,safe_error(exc))
+                if exc.code in (401,404):
+                    raise SystemExit('Invalid or revoked bot token. Set BOT_TOKEN in Render.') from None
+                time.sleep(5)
     finally:
         if store is not None:
             store.db.close()
