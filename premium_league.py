@@ -1,6 +1,6 @@
 """Premium League — standalone Telegram referral giveaway bot.
 Python 3.10+; install: pip install 'Pillow>=10.1,<13' 'Flask>=3.1,<4' 'waitress>=3.0.2,<4'
-Set BOT_TOKEN in Render Environment (use a regenerated BotFather token).
+Private copy: embedded bot token and owner ID. Do not commit or share publicly. Environment variables can override both.
 OWNER_ID defaults to the configured owner; override via environment if needed.
 Start: python premium_league.py | Health check: /health
 Optional DB_PATH=/var/data/giveaway.sqlite3 with a persistent Render disk.
@@ -485,7 +485,7 @@ def start_server(health):
 
 # ENTRY POINT
 def main():
-    token = os.environ.get('BOT_TOKEN')
+    token = os.environ.get('BOT_TOKEN') or '9047979174:AAEvEc9tSU8UokjOFHMSt6woswLykx4CR70'
     owner = os.environ.get('OWNER_ID', '8404630327')
     if not token or not owner.isdigit():
         raise SystemExit('Set BOT_TOKEN and numeric OWNER_ID environment variables first.')
