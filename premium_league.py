@@ -190,7 +190,7 @@ def render(text):
     buf=io.BytesIO(); im.convert('RGB').save(buf,format='JPEG',quality=91,optimize=True); return buf.getvalue()
 
 # TELEGRAM BOT
-import uuid, os, json, urllib.request, urllib.parse, urllib.error, time, logging, re, html, math
+import uuid, os, json, urllib.request, urllib.parse, urllib.error, time, logging, re, html, math, signal
 from datetime import datetime, timezone
 
 logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
@@ -416,7 +416,7 @@ class Bot:
                 if p and p['verified'] is not None:
                     self.pending[uid]='name'; return self.send(uid,'✏️ Send a nickname (2–24 characters). It will be visible to other participants. Avoid personal information.',[back()],mid)
             return
-        t=msg.get('text','').strip(); cmd=t.split(maxsplit=1)[0].split('@')[0] if t else ''
+        t=(msg.get('text') or '').strip(); cmd=t.split(maxsplit=1)[0].split('@')[0] if t else ''
         if cmd=='/text' and uid in self.last_text:
             return self.api.call('sendMessage',chat_id=uid,text=self.last_text[uid],parse_mode='HTML',link_preview_options={'is_disabled':True})
         if cmd=='/start':
@@ -432,7 +432,9 @@ class Bot:
             if e: self.s.rename(e['id'],uid,t)
             self.pending.pop(uid,None); return self.profile(uid)
         return self.home(uid)
-    def run(self, heartbeat=None):
+    def run(self, heartbeat=None, stop=None):
+        # deleteWebhook clears any webhook left behind by a previous deployment/config so
+        # getUpdates (long polling) is not rejected with a 409 "terms conflict" error.
         self.api.call('deleteWebhook',drop_pending_updates=False); offset=None
         logging.info('Connected as @%s; polling startup', self.username)
         try: self.api.call('setMyCommands',commands=[{'command':'start','description':'Open Premium League'},{'command':'text','description':'Read current card as text'},{'command':'cancel','description':'Cancel current input'}])
@@ -440,11 +442,13 @@ class Bot:
         try:
             self.api.call('setMyCommands',scope={'type':'chat','chat_id':self.owner},commands=[{'command':'start','description':'Open Premium League'},{'command':'owner','description':'Owner control panel'},{'command':'text','description':'Read current card as text'},{'command':'cancel','description':'Cancel current input'}])
         except APIError as exc: logging.warning('Owner command menu unavailable (%s); /owner still works',exc.code)
-        while True:
+        poll_errors=0
+        while stop is None or not stop.is_set():
             try:
                 self.finish(); args={'timeout':20,'allowed_updates':['message','callback_query']}
                 if offset is not None: args['offset']=offset
                 updates=self.api.call('getUpdates',**args)
+                poll_errors=0
                 if heartbeat: heartbeat()
                 for u in updates:
                     try: self.handle(u)
@@ -457,11 +461,17 @@ class Bot:
                             except APIError as reply_error: logging.warning('Error reply failed: %s',safe_error(reply_error))
                     offset=u['update_id']+1
                     if heartbeat: heartbeat()
+                    if stop is not None and stop.is_set(): break
             except APIError as exc:
                 logging.warning('Polling failed (%s): %s',exc.code,safe_error(exc))
                 if exc.code in (401,404): raise
-                if exc.code==409: logging.warning('Another polling process or webhook is active. Stop other copies of this bot.')
-                time.sleep(5)
+                if exc.code==409: logging.warning('Another polling process or webhook is active. Stop other copies of this bot (duplicate Render deploy, or a webhook still set elsewhere).')
+                poll_errors+=1
+                delay=min(5*poll_errors,30)
+                if stop is not None:
+                    if stop.wait(delay): break
+                else:
+                    time.sleep(delay)
 
 # HTTP HEALTH SERVICE
 """Minimal public Flask health service; never exposes bot or participant data."""
@@ -474,6 +484,7 @@ class Health:
         self.max_age, self.clock = max_age, clock
         self._last = None
         self._lock = threading.Lock()
+        self.started_at = clock()
 
     def beat(self):
         with self._lock:
@@ -483,6 +494,12 @@ class Health:
         with self._lock:
             return self._last is not None and self.clock() - self._last <= self.max_age
 
+    def status(self):
+        with self._lock:
+            if self._last is None:
+                return 'starting', self.clock() - self.started_at
+            return ('ok' if self.clock() - self._last <= self.max_age else 'stalled'), self.clock() - self._last
+
 
 def create_app(health):
     from flask import Flask, jsonify
@@ -490,46 +507,79 @@ def create_app(health):
     @app.get('/')
     @app.get('/health')
     def status():
-        ready = health.ready()
-        return jsonify(status='ok' if ready else 'unavailable'), 200 if ready else 503
+        state, age = health.status()
+        body = {'status': state, 'polling_age_seconds': round(age, 1)}
+        # 'starting' is expected for a short window right after boot (before the first
+        # getUpdates round-trip completes) and must not be reported as failure.
+        code = 200 if state in ('ok', 'starting') else 503
+        return jsonify(**body), code
     return app
 
 
 def start_server(health):
     from waitress import create_server
-    server = create_server(create_app(health), host='0.0.0.0', port=int(os.environ.get('PORT', '10000')), threads=2)
+    port = int(os.environ.get('PORT', '10000'))
+    server = create_server(create_app(health), host='0.0.0.0', port=port, threads=4)
     thread = threading.Thread(target=server.run, name='health-http', daemon=True)
     thread.start()
-    logging.info('HTTP health service listening on port %s', os.environ.get('PORT', '10000'))
+    logging.info('HTTP health service listening on 0.0.0.0:%s', port)
     return server
 
 # ENTRY POINT
 def main():
-    token = os.environ.get('BOT_TOKEN') or '9047979174:AAEvEc9tSU8UokjOFHMSt6woswLykx4CR70'
+    token = os.environ.get('BOT_TOKEN')
     owner = os.environ.get('OWNER_ID', '8404630327')
-    if not token or not owner.isdigit():
-        raise SystemExit('Set BOT_TOKEN and numeric OWNER_ID environment variables first.')
+    # No hardcoded token fallback: an embedded token that is ever pasted, committed, or
+    # shared gets auto-revoked by Telegram's leak scanner, which silently kills the bot.
+    if not token:
+        raise SystemExit('BOT_TOKEN environment variable is not set. Set it in Render → Environment before deploying.')
+    if not owner.isdigit():
+        raise SystemExit('OWNER_ID must be a numeric Telegram user ID.')
     db_path = os.environ.get('DB_PATH', 'giveaway.sqlite3')
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     health = Health()
     server = start_server(health)
     store = None
+    stop = threading.Event()
+
+    def _handle_signal(signum, _frame):
+        logging.info('Received signal %s; shutting down gracefully.', signum)
+        stop.set()
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
+    except ValueError:
+        pass  # signal() only works in the main thread of the main interpreter; ignore elsewhere.
+
     try:
         # SQLite is opened and used only by the main polling thread.
         store = Store(db_path)
-        while True:
+        backoff = 5
+        while not stop.is_set():
             try:
                 bot = Bot(Telegram(token), store, int(owner), glass=os.environ.get('GLASS_UI', '1') != '0')
-                bot.run(heartbeat=health.beat)
+                backoff = 5  # reset after a successful connect
+                bot.run(heartbeat=health.beat, stop=stop)
             except APIError as exc:
-                logging.error('Telegram startup/polling failure (%s): %s',exc.code,safe_error(exc))
-                if exc.code in (401,404):
-                    raise SystemExit('Invalid or revoked bot token. Set BOT_TOKEN in Render.') from None
-                time.sleep(5)
+                logging.error('Telegram startup/polling failure (%s): %s', exc.code, safe_error(exc))
+                if exc.code in (401, 404):
+                    raise SystemExit('Invalid or revoked bot token. Set a fresh BOT_TOKEN in Render.') from None
+                if stop.wait(backoff):
+                    break
+                backoff = min(backoff * 2, 60)
+            except Exception as exc:
+                # Last-resort guard: never let an unexpected error kill the whole process
+                # silently without at least logging it and attempting recovery.
+                logging.error('Unexpected failure in bot loop: %s: %s', type(exc).__name__, safe_error(exc))
+                if stop.wait(backoff):
+                    break
+                backoff = min(backoff * 2, 60)
     finally:
         if store is not None:
             store.db.close()
         server.close()
+        logging.info('Shutdown complete.')
 
 
 if __name__ == '__main__':
