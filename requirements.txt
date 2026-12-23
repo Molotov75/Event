@@ -1,2 +1,2 @@
-playwright==1.62.0
-Pillow==13.0.0
+python-telegram-bot>=21.0
+flask>=3.0.0
