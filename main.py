@@ -10,7 +10,7 @@ from flask import Flask
 from threading import Thread
 
 #only for the web
-app = Flask(name)
+app = Flask(__name__)
 
 @app.route("/")
 def home():
