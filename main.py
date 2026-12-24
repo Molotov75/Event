@@ -10,22 +10,24 @@ from flask import Flask
 from threading import Thread
 
 #only for the web
-app_web = Flask(__name__)
+app = Flask(name)
 
-@app_web.route("/")
+@app.route("/")
 def home():
     return "write whatever u want or create a web page❗️😼", 200
 
-@app_web.route("/health")
+@app.route("/health")
 def health():
     return "OK", 200
 
 def run():
-    app_web.run(host="0.0.0.0", port=10000)
+    app.run(host="0.0.0.0", port=10000)
 
 def keep_alive():
     server = Thread(target=run, daemon=True)
     server.start()
+keep_alive()
+
 from datetime import datetime, timedelta
 import requests
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ChatMember
